@@ -4,13 +4,13 @@
 // is signed out, or not reachable) is NOT a refusal: the verdict waits, and the
 // draft waits with it (an outbound draft's check never lapses).
 
-import { resolveRef, type ResolvedMedia } from "./media.ts";
+import { imageSize, resolveRef, type ResolvedMedia } from "./media.ts";
 import { checkDraft, describe } from "./rules.ts";
 import type { AwaitingCheck } from "./muster/client.ts";
 import { MusterError } from "./muster/client.ts";
 import type { DriverSession } from "./poster.ts";
 import type { SiteConfig } from "./config.ts";
-import { isVenue, type SessionState, type SiteAdapter, type Venue } from "./sites/types.ts";
+import { isApiAdapter, isVenue, type AccountCheck, type Adapter, type ApiAdapter, type SessionState, type SiteAdapter, type Venue } from "./sites/types.ts";
 
 export interface CheckClient {
   checks(): Promise<AwaitingCheck[]>;
@@ -20,7 +20,7 @@ export interface CheckClient {
 
 export interface CheckerDeps {
   client: CheckClient;
-  adapters: Partial<Record<Venue, SiteAdapter>>;
+  adapters: Partial<Record<Venue, Adapter>>;
   sites: Partial<Record<Venue, SiteConfig>>;
   mediaRoot: string;
   checkSession: boolean;
@@ -39,6 +39,7 @@ export type Verdict =
 export class Checker {
   private readonly d: CheckerDeps;
   private readonly sessions = new Map<Venue, { at: number; state: SessionState }>();
+  private readonly accounts = new Map<Venue, { at: number; state: AccountCheck }>();
 
   constructor(deps: CheckerDeps) {
     this.d = deps;
@@ -83,7 +84,7 @@ export class Checker {
       local.push(r.media);
     }
     const vs = checkDraft(
-      { venue, target: a.target ?? { kind: "", ref: "" }, body: a.body, media: local.map((m) => ({ ref: m.ref, contentType: m.contentType, size: m.size })) },
+      { venue, target: a.target ?? { kind: "", ref: "" }, body: a.body, media: local.map((m) => ({ ref: m.ref, contentType: m.contentType, size: m.size, ...(imageSize(m.bytes) ?? { width: 0, height: 0 }) })) },
       adapter, site && { enabled: site.enabled, allowMentions: site.allow_mentions, ...(site.max_length ? { maxLength: site.max_length } : {}) },
     );
     if (vs.length) return { draftId: id, verdict: "refused", detail: describe(vs) };
@@ -109,14 +110,39 @@ export class Checker {
       }
     }
 
+    // An API venue: the token must be valid and hold the venue's scopes, and it
+    // must reach the configured account (always checked; check_session is for
+    // browser sites). A permanent problem refuses the draft, naming it; an API
+    // that cannot be reached only defers the verdict.
+    if (isApiAdapter(adapter) && site && isVenue(venue)) {
+      const a = await this.account(venue, adapter, site.account);
+      if (!a.ok) return a.permanent ? { draftId: id, verdict: "refused", detail: a.detail } : { draftId: id, verdict: "deferred", detail: a.detail };
+      return { draftId: id, verdict: "sendable" };
+    }
     if (this.d.checkSession && adapter && site && isVenue(venue)) {
-      const s = await this.session(venue, adapter);
+      const s = await this.session(venue, adapter as SiteAdapter);
       if (!s.signedIn) return { draftId: id, verdict: "deferred", detail: `${venue}: ${s.detail}; sign in in the plugin's browser profile` };
       if ((s.account ?? "").toLowerCase() !== site.account.toLowerCase()) {
         return { draftId: id, verdict: "deferred", detail: `${venue}: the browser is signed in as ${s.account ?? "an unreadable account"}, not ${site.account}` };
       }
     }
     return { draftId: id, verdict: "sendable" };
+  }
+
+  private async account(venue: Venue, adapter: ApiAdapter, account: string): Promise<AccountCheck> {
+    const ttl = this.d.sessionTtlMs ?? 5 * 60_000;
+    const hit = this.accounts.get(venue);
+    if (hit && this.d.now() - hit.at < ttl) return hit.state;
+    let state: AccountCheck;
+    try {
+      state = await adapter.checkAccount(account);
+    } catch (e) {
+      state = { ok: false, permanent: false, detail: `${venue}: the account check failed: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    // Only a pass is reused: a refusal is re-checked on the next sweep, so a
+    // new token is taken up at once.
+    if (state.ok) this.accounts.set(venue, { at: this.d.now(), state });
+    return state;
   }
 
   private async session(venue: Venue, adapter: SiteAdapter): Promise<SessionState> {

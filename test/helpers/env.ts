@@ -46,3 +46,13 @@ export function putMedia(root: string, ref: string, ext: string, bytes: Uint8Arr
 export function site(account: string, extra: Partial<SiteConfig> = {}): SiteConfig {
   return { enabled: true, account, min_gap_seconds: 0, allow_mentions: false, ...extra };
 }
+
+/** A JPEG whose SOF0 marker says `width` x `height` (enough for imageSize). */
+export function jpegSized(width: number, height: number, salt = 0): Uint8Array {
+  return new Uint8Array([
+    0xff, 0xd8, // SOI
+    0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, // APP0 JFIF
+    0xff, 0xc0, 0, 17, 8, (height >> 8) & 0xff, height & 0xff, (width >> 8) & 0xff, width & 0xff, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, // SOF0
+    0xff, 0xd9, salt & 0xff, // EOI + salt
+  ]);
+}

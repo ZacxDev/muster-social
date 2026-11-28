@@ -81,3 +81,38 @@ export function stage(stageDir: string, m: ResolvedMedia): string {
   writeFileSync(p, m.bytes, { mode: 0o600, flag: "wx" });
   return p;
 }
+
+/** An image's pixel size from its header (JPEG SOF marker, PNG IHDR), or null
+ * when the bytes do not say. EXIF orientation is not applied. */
+export function imageSize(b: Uint8Array): { width: number; height: number } | null {
+  const t = sniff(b);
+  const u16 = (i: number) => ((b[i] ?? 0) << 8) | (b[i + 1] ?? 0);
+  if (t === "image/png") {
+    if (b.length < 24) return null;
+    const u32 = (i: number) => (((b[i] ?? 0) << 24) >>> 0) + ((b[i + 1] ?? 0) << 16) + ((b[i + 2] ?? 0) << 8) + (b[i + 3] ?? 0);
+    const width = u32(16);
+    const height = u32(20);
+    return width && height ? { width, height } : null;
+  }
+  if (t === "image/jpeg") {
+    let i = 2;
+    while (i + 3 < b.length) {
+      if (b[i] !== 0xff) return null;
+      const marker = b[i + 1] ?? 0;
+      if (marker === 0xff) { i++; continue; } // fill byte
+      if (marker === 0xd9 || marker === 0xda) return null; // end of image / start of scan before any SOF
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; } // no length
+      const len = u16(i + 2);
+      if (len < 2) return null;
+      const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+      if (isSof) {
+        if (i + 8 >= b.length) return null;
+        const height = u16(i + 5);
+        const width = u16(i + 7);
+        return width && height ? { width, height } : null;
+      }
+      i += 2 + len;
+    }
+  }
+  return null;
+}

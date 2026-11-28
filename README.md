@@ -21,8 +21,12 @@ Sites in v0:
 |---|---|---|
 | X (x.com) | yes, text and up to 4 images or 1 video | yes, under any status |
 | LinkedIn | yes, on your own feed, text and up to 4 images or 1 video | yes, a comment on **your own** posts only |
+| Instagram (Graph API, no browser) | yes, 1 JPEG or a carousel of up to 10 | no |
+| Facebook Page (Graph API, no browser) | yes, text and up to 10 images | no |
 
-New sites plug in through one adapter interface (`src/sites/types.ts`).
+New sites plug in through one of two adapter interfaces (`src/sites/types.ts`):
+a browser adapter (X, LinkedIn), or an API adapter that needs no browser
+(Instagram and Facebook, [below](#instagram-and-facebook-graph-api)).
 
 ## Pacing
 
@@ -263,11 +267,121 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `sites.*.min_gap_seconds` | 900 / 1800 | minimum time between two posts on the site |
 | `sites.*.allow_mentions` | false | |
 | `sites.*.max_length` | site limit | |
+| `sites.<instagram\|facebook>.account` | required | the numeric Instagram user id, or the Page id |
+| `meta.graph_version` | required | the pinned Graph API version, e.g. `v24.0` |
+| `meta.graph_url` | `https://graph.facebook.com` | |
+| `meta.token_file` or `meta.token_env` | one required | the access token's file (mode 0600) or environment variable |
+| `meta.media_host.put_url`, `.public_url` | required | URL templates with `{sha256}` (and `{ext}`) |
+| `meta.media_host.auth_header` | `Authorization` | |
+| `meta.media_host.auth_file` or `.auth_env` | none | the header's value |
+
+## Instagram and Facebook (Graph API)
+
+These two venues use Meta's Graph API instead of a browser. Nothing opens a
+browser for them, so they also run where there is none (a server).
+
+### What it needs
+
+- **A token** with, per venue, these scopes (`debug_token` must list each):
+  - `instagram`: `instagram_basic`, `instagram_content_publish`,
+    `pages_show_list`, `pages_read_engagement`;
+  - `facebook`: `pages_manage_posts`, `pages_show_list`, `pages_read_engagement`.
+
+  Use a Page access token for the Page your Instagram professional account is
+  linked to. It is read from a file (`meta.token_file`, mode 0600) or an
+  environment variable (`meta.token_env`) each time it is used, never from the
+  config or the command line, and it is never logged: it goes only in the
+  `Authorization` header (and as `debug_token`'s `input_token`), and is cut out
+  of every error text.
+- **A media host.** The Graph API fetches each image by URL, so the plugin
+  first PUTs the approved bytes to `meta.media_host.put_url` (with the header
+  `auth_header`, its value from `auth_file` or `auth_env`), then GETs them back
+  from `public_url` and requires the approved SHA-256. Both are templates:
+  `{sha256}` and `{ext}` (`jpg` or `png`) are filled in, e.g.
+  `https://media.example.com/admin/social/{sha256}.{ext}` and
+  `https://media.example.com/social/{sha256}.{ext}`. Serve the public URL
+  without authentication; the names are content hashes.
+- **A pinned API version**, `meta.graph_version` (e.g. `"v24.0"`). There is no
+  default: an API version change is a config change you make on purpose.
+
+```json
+"sites": {
+  "instagram": { "enabled": true, "account": "<instagram user id>" },
+  "facebook":  { "enabled": true, "account": "<page id>" }
+},
+"meta": {
+  "graph_version": "v24.0",
+  "token_env": "META_GRAPH_TOKEN",
+  "media_host": {
+    "put_url": "https://media.example.com/admin/social/{sha256}.{ext}",
+    "public_url": "https://media.example.com/social/{sha256}.{ext}",
+    "auth_header": "Authorization",
+    "auth_env": "MEDIA_HOST_AUTH"
+  }
+}
+```
+
+### How a post goes out
+
+The check (`draft_checks`) runs the sending rules, then `debug_token`: a
+token that is missing, invalid, expired or lacks a scope **refuses** the draft
+and names what is missing; a Graph API that cannot be reached only defers the
+verdict. On the claim, before anything is made:
+
+1. the token check again, and no post with exactly this text on the account
+   since the start of the day (UTC). One there refuses the draft
+   (`duplicate_present`); a listing that cannot be read in full refuses it too
+   (`page_not_loaded`);
+2. each image is PUT to the media host and read back;
+3. **Instagram**: one container per image (`is_carousel_item` for a
+   carousel), then the carousel container with the caption, each polled until
+   `FINISHED`. A set with an `ERROR` or `EXPIRED` container is rebuilt from
+   scratch (twice at most), else refused (`container_error`).
+   **Facebook**: one unpublished photo per image (`/photos`, `published=false`).
+4. the gate: the journal's `open` record is written and fsynced, then the one
+   irreversible call is made: `media_publish`, or `/feed` with `message` and
+   `attached_media`;
+5. read back: the new post by the id the call returned, else by its text.
+
+Everything before step 4 is reversible: unpublished containers and photos are
+never shown. While steps 2 and 3 run, the claim's lease is renewed
+(`/plugin/v1/drafts/{id}/renew`, at most every 45 s), so a slow carousel is not
+refused for its lease.
+
+### An unknown outcome is adopted, or stays unknown
+
+After the call, as for the browser sites, only `posted` or `unknown` exist. A
+call that failed or whose answer was lost is read back by its text; an
+attempt left `open` by a crash is looked up when the plugin starts again, and
+every minute while claiming is held. The account's posts since the start of
+the attempt's UTC day are listed (Instagram `/{ig-user}/media`, Facebook
+`/{page}/posts`), and a post whose text is **exactly** the approved body (by
+SHA-256) is adopted: the draft becomes `posted` and is reported with the
+post's link. No match, more than one match, or a listing that cannot be read
+in full leaves it `unknown`: not reported, claiming held, until it is adopted
+or you resolve it (`muster-social resolve`). muster marks the claim
+unconfirmed when its lease lapses and escalates it to you.
+
+The text is posted exactly as approved: nothing is appended, so adoption can
+match it.
+
+### Rules
+
+| rule | Instagram | Facebook |
+|---|---|---|
+| length | 2,200 characters | 63,206 characters |
+| hashtags | at most 30 | |
+| media | 1 to 10 JPEG images, each at most 8 MiB, aspect ratio 4:5 to 1.91:1 | 0 to 10 JPEG or PNG images, each at most 10 MiB |
+| target | new posts only | new posts only |
+
+muster's own upload cap (5 MiB per image) also applies.
 
 ## Unverified live
 
-Nothing here has been run against the live x.com or linkedin.com. In
-particular:
+Nothing here has been run against the live x.com, linkedin.com or Meta's
+Graph API. For Instagram and Facebook, the request shapes follow Meta's
+reference and are tested against a fake (`test/helpers/fakeGraph.ts`); the
+first live post should be watched. For X and LinkedIn in particular:
 
 - **Every selector** in `src/sites/selectors.ts`. These are attributes and
   class names observed on the sites' pages, not a documented interface: X's
@@ -313,7 +427,8 @@ src/
   sites/types.ts      BrowserDriver and SiteAdapter interfaces
   sites/selectors.ts  every selector, one table per site
   sites/target.ts     the element check every driver action runs in the page
-  sites/x.ts, sites/linkedin.ts   the adapters
+  sites/x.ts, sites/linkedin.ts   the browser adapters
+  sites/meta.ts       the Graph API adapter (instagram, facebook): no browser
   sites/dom.ts        HTML parsing (the same code reads live pages and fixtures)
   browser/playwright.ts   the real driver
 ```

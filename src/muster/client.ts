@@ -220,6 +220,16 @@ export class MusterClient {
     });
   }
 
+  /** Extend a claim's lease to 2 minutes from now (muster caps it at 10
+   * minutes after the claim). Not retried: a renewal that fails only means the
+   * lease runs out at its old time, which the caller assumes. */
+  async renew(draftId: number): Promise<{ draft_id: number; lease_until: string; lease_max: string }> {
+    const path = `/plugin/v1/drafts/${draftId}/renew`;
+    const r = await this.raw("POST", path);
+    if (r.status !== 200) throw this.fail("POST", path, r);
+    return r.json as { draft_id: number; lease_until: string; lease_max: string };
+  }
+
   async checks(): Promise<AwaitingCheck[]> {
     const r = await this.raw("GET", "/plugin/v1/drafts/checks");
     if (r.status !== 200) throw this.fail("GET", "/plugin/v1/drafts/checks", r);

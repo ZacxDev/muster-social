@@ -3,13 +3,16 @@
 // before anything opens a browser.
 
 import { codePointLength, findMentions, firstHiddenChar, xWeightedLength } from "./text.ts";
-import type { OutboundTarget, SiteAdapter } from "./sites/types.ts";
+import type { AdapterBase, OutboundTarget } from "./sites/types.ts";
 
 export interface DraftForRules {
   venue: string;
   target: OutboundTarget;
   body: string;
-  media: { ref: string; contentType: string; size: number }[];
+  /** width/height: absent before the bytes are read; 0 when the bytes do not
+   * say. A venue with an aspect rule refuses 0 and skips absent (the claim
+   * runs the rules again with them after the re-hash). */
+  media: { ref: string; contentType: string; size: number; width?: number; height?: number }[];
 }
 
 export interface SiteRuleConfig {
@@ -24,7 +27,7 @@ export interface Violation {
   detail: string;
 }
 
-export function checkDraft(d: DraftForRules, adapter: SiteAdapter | undefined,
+export function checkDraft(d: DraftForRules, adapter: AdapterBase | undefined,
   cfg: SiteRuleConfig | undefined): Violation[] {
   if (!adapter || !cfg || !cfg.enabled) {
     return [{ rule: "venue", detail: `venue ${JSON.stringify(d.venue)} is not a site this plugin posts to (enabled: ${enabledHint(adapter, cfg)})` }];
@@ -75,10 +78,36 @@ export function checkDraft(d: DraftForRules, adapter: SiteAdapter | undefined,
   if (!L.mixMedia && images.length && videos.length) {
     out.push({ rule: "media-mix", detail: `${d.venue} does not mix images and a video in one ${kind}` });
   }
+  if (L.minMedia !== undefined && d.media.length < L.minMedia) {
+    out.push({ rule: "media-count", detail: `a ${d.venue} ${kind} needs at least ${L.minMedia} medium${L.minMedia === 1 ? "" : "s"}` });
+  }
+  if (L.maxHashtags !== undefined) {
+    const tags = countHashtags(d.body);
+    if (tags > L.maxHashtags) out.push({ rule: "hashtags", detail: `the body has ${tags} hashtags; ${d.venue} allows ${L.maxHashtags}` });
+  }
+  if (L.imageAspect) {
+    const { min, max } = L.imageAspect;
+    for (const m of images) {
+      if (m.width === undefined || m.height === undefined) continue; // not measured yet (the claim's first pass, before the re-hash)
+      if (!m.width || !m.height) {
+        out.push({ rule: "media-aspect", detail: `${m.ref}: its pixel size could not be read; ${d.venue} needs an aspect ratio between ${min} and ${max}` });
+        continue;
+      }
+      const r = m.width / m.height;
+      if (r < min || r > max) {
+        out.push({ rule: "media-aspect", detail: `${m.ref} is ${m.width}x${m.height} (ratio ${r.toFixed(3)}); ${d.venue} takes ${min} to ${max}` });
+      }
+    }
+  }
   return out;
 }
 
-function enabledHint(adapter: SiteAdapter | undefined, cfg: SiteRuleConfig | undefined): string {
+/** `#tag` words: a `#` not preceded by a word character, then a letter, digit or `_`. */
+export function countHashtags(body: string): number {
+  return [...body.matchAll(/(?<![\p{L}\p{N}_&])[#＃][\p{L}\p{N}_]/gu)].length;
+}
+
+function enabledHint(adapter: AdapterBase | undefined, cfg: SiteRuleConfig | undefined): string {
   if (!adapter) return "unknown venue";
   return cfg ? "off in config" : "not configured";
 }

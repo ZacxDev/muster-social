@@ -21,6 +21,28 @@
       "account": "your-profile-slug",
       "min_gap_seconds": 1800,
       "allow_mentions": false
+    },
+    "instagram": {
+      "enabled": false,
+      "account": "17841400000000000",
+      "min_gap_seconds": 3600,
+      "allow_mentions": false
+    },
+    "facebook": {
+      "enabled": false,
+      "account": "100000000000000",
+      "min_gap_seconds": 3600,
+      "allow_mentions": false
+    }
+  },
+  "meta": {
+    "graph_version": "v24.0",
+    "token_file": "~/.config/muster-social/meta-token",
+    "media_host": {
+      "put_url": "https://media.example.com/admin/social/{sha256}.{ext}",
+      "public_url": "https://media.example.com/social/{sha256}.{ext}",
+      "auth_header": "Authorization",
+      "auth_file": "~/.config/muster-social/media-host-auth"
     }
   }
 }
