@@ -38,6 +38,7 @@
   "meta": {
     "graph_version": "v24.0",
     "token_file": "~/.config/muster-social/meta-token",
+    "app_token_file": "~/.config/muster-social/meta-app-token",
     "media_host": {
       "put_url": "https://media.example.com/admin/social/{sha256}.{ext}",
       "public_url": "https://media.example.com/social/{sha256}.{ext}",

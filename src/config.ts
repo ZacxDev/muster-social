@@ -54,6 +54,9 @@ export interface MetaConfig {
   graph_url: string;
   /** The access token: a Page access token for the Page the Instagram account is linked to. */
   token: SecretRef;
+  /** Optional: an app access token, used ONLY to call debug_token on `token`.
+   * Without it, `token` inspects itself. */
+  app_token?: SecretRef;
   media_host: MediaHostConfig;
 }
 
@@ -102,7 +105,7 @@ function defaults(): Omit<Config, "server_url"> {
 
 const TOP = new Set(["server_url", "allow_insecure_http", "token_file", "state_dir", "media_root", "claim_wait_seconds",
   "check_session", "check_interval_seconds", "browser", "sites", "meta"]);
-const META = new Set(["graph_version", "graph_url", "token_file", "token_env", "media_host"]);
+const META = new Set(["graph_version", "graph_url", "token_file", "token_env", "app_token_file", "app_token_env", "media_host"]);
 const MEDIA_HOST = new Set(["put_url", "public_url", "auth_header", "auth_file", "auth_env"]);
 export const META_VENUES: readonly Venue[] = ["instagram", "facebook"];
 const BROWSER = new Set(["user_data_dir", "channel", "executable_path", "headless"]);
@@ -199,10 +202,12 @@ export function parseConfig(raw: unknown): Config {
     if (typeof authHeader !== "string" || !/^[A-Za-z0-9-]{1,64}$/u.test(authHeader)) throw new Error("config: meta.media_host.auth_header is a header name");
     const auth = secretRef(mh["auth_file"], mh["auth_env"], "meta.media_host.auth", false, str);
     const token = secretRef(mr["token_file"], mr["token_env"], "meta.token", true, str);
+    const appToken = secretRef(mr["app_token_file"], mr["app_token_env"], "meta.app_token", false, str);
     meta = {
       graph_version: ver,
       graph_url: checkUrl(graphUrl, allowHttp, "meta.graph_url").replace(/\/+$/u, ""),
       token: token as SecretRef,
+      ...(appToken ? { app_token: appToken } : {}),
       media_host: { put_url: tmpl("put_url"), public_url: tmpl("public_url"), auth_header: authHeader, ...(auth ? { auth } : {}) },
     };
   }

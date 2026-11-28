@@ -15,7 +15,7 @@ import { makeMetaAdapter, MAX_CAROUSEL, type MetaTiming } from "../src/sites/met
 import { parseConfig, type MetaConfig } from "../src/config.ts";
 import type { ApiAdapter, ApiPostContext, PostOutcome } from "../src/sites/types.ts";
 import { FakeMuster, TOKEN as MUSTER_TOKEN } from "./helpers/fakeMuster.ts";
-import { FakeGraph, IG, PAGE, TOKEN, MEDIA_AUTH, VERSION, ALL_SCOPES } from "./helpers/fakeGraph.ts";
+import { FakeGraph, IG, PAGE, TOKEN, APP_TOKEN, MEDIA_AUTH, VERSION, ALL_SCOPES } from "./helpers/fakeGraph.ts";
 import { jpegSized, putMedia, site, tmp } from "./helpers/env.ts";
 
 const T0 = Date.UTC(2026, 0, 2, 17, 30); // 17:30 UTC
@@ -39,6 +39,7 @@ beforeEach(async () => {
   mkdirSync(join(dir.dir, "secrets"), { recursive: true });
   writeFileSync(join(dir.dir, "secrets", "token"), TOKEN + "\n", { mode: 0o600 });
   writeFileSync(join(dir.dir, "secrets", "media"), MEDIA_AUTH + "\n", { mode: 0o600 });
+  writeFileSync(join(dir.dir, "secrets", "app"), APP_TOKEN + "\n", { mode: 0o600 });
 });
 afterEach(async () => {
   await m.stop();
@@ -46,11 +47,12 @@ afterEach(async () => {
   dir.done();
 });
 
-function metaCfg(): MetaConfig {
+function metaCfg(o: { appToken?: boolean } = {}): MetaConfig {
   return {
     graph_version: VERSION,
     graph_url: g.url,
     token: { file: join(dir.dir, "secrets", "token") },
+    ...(o.appToken ? { app_token: { file: join(dir.dir, "secrets", "app") } } : {}),
     media_host: {
       put_url: `${g.url}/admin/social/{sha256}.{ext}`,
       public_url: `${g.url}/social/{sha256}.{ext}`,
@@ -70,9 +72,9 @@ interface World {
 
 const journalPath = () => join(dir.dir, "state", "journal.jsonl");
 
-function world(o: { journal?: Journal; timing?: Partial<MetaTiming>; noRenew?: boolean; instagram?: ApiAdapter } = {}): World {
+function world(o: { journal?: Journal; timing?: Partial<MetaTiming>; noRenew?: boolean; instagram?: ApiAdapter; appToken?: boolean } = {}): World {
   const timing = { ...FAST_META, ...o.timing };
-  const deps = { cfg: metaCfg(), now: () => clock.t, sleep: async (ms: number) => { clock.t += ms; }, timing };
+  const deps = { cfg: metaCfg({ appToken: !!o.appToken }), now: () => clock.t, sleep: async (ms: number) => { clock.t += ms; }, timing };
   const adapters = {
     instagram: o.instagram ?? makeMetaAdapter("instagram", deps),
     facebook: makeMetaAdapter("facebook", deps),
@@ -480,4 +482,121 @@ test("config: meta needs a pinned graph_version, one token source (file or env),
   bad({ media_host: { ...base.meta.media_host, public_url: "http://media.example.com/{sha256}" } }, /must be https/u);
   assert.throws(() => parseConfig({ ...base, meta: undefined }), /meta is required for instagram\/facebook/u);
   assert.throws(() => parseConfig({ ...base, sites: { facebook: { account: "my-page" } } }), /numeric Page id/u);
+});
+
+// --- round-1 audit fixes ----------------------------------------------------
+
+test("read-back: a GET of the id our own call returned is posted even when Meta shows other text; no text search after it", async () => {
+  g.readBackText = "Meta rewrote this";
+  const w = world();
+  const out = await w.poster.handle(claim(40, "Our own id", "facebook", covers(1)));
+  assert.equal(out.action, "posted");
+  assert.equal(m.results.get(40)?.external_ref, g.posts[0]?.permalink);
+  assert.match(m.results.get(40)?.detail ?? "", /its text differs from the approved body/u);
+  assert.ok(w.logs.some((l) => /post \S+ reads back with a text other than the approved body/u.test(l)));
+  const publishAt = g.requests.findIndex((r) => r.path.endsWith("/feed"));
+  assert.ok(publishAt > 0);
+  assert.deepEqual(g.requests.slice(publishAt + 1).filter((r) => r.path.endsWith("/posts")).map((r) => r.path), [], "no listing after the id read-back");
+});
+
+test("API venues refuse a body with leading or trailing whitespace, or a carriage return", async () => {
+  const w = world();
+  for (const [id, body, venue] of [[41, " lead", "facebook"], [42, "trail\n", "instagram"], [43, "a\r\nb", "facebook"]] as const) {
+    const out = await w.poster.handle(claim(id, body, venue, covers(1, id)));
+    assert.equal(out.action === "refused" && out.code, "rules", body);
+    assert.match(out.action === "refused" ? out.detail : "", /rule exact-text/u, body);
+  }
+  assert.equal(g.hosted.size, 0);
+});
+
+test("API venues refuse an empty body, even with media", async () => {
+  const w = world();
+  for (const [id, venue] of [[44, "facebook"], [45, "instagram"]] as const) {
+    const out = await w.poster.handle(claim(id, "", venue, covers(1, id)));
+    assert.equal(out.action === "refused" && out.code, "rules", venue);
+    assert.match(out.action === "refused" ? out.detail : "", /rule empty: \w+ needs text beside media/u, venue);
+  }
+  assert.equal(g.publishCount(), 0);
+});
+
+test("listings: no `since` is sent; time-based paging (a next link, no cursor) is incomplete; cursors are followed", async () => {
+  // time-based paging with more than one page: the day cannot be read in full
+  g.timePaging = true;
+  g.pageSize = 1;
+  for (let i = 0; i < 3; i++) g.addPost("instagram", `other ${i}`, T0 - 1000 * (i + 1));
+  const w = world();
+  const out = await w.poster.handle(claim(46, "Time paged", "instagram", covers(1)));
+  assert.equal(out.action === "refused" && out.code, "page_not_loaded");
+  assert.match(out.action === "refused" ? out.detail : "", /more pages than were read/u);
+  // cursor paging: an exact match on the third page is adopted
+  g.timePaging = false;
+  const body = "On page three";
+  const j = new Journal(journalPath());
+  j.append({ t: "claimed", draft_id: 47, venue: "instagram", target_kind: "post", target_ref: "", body_sha256: sha256Hex(body), at: T0 });
+  j.append({ t: "open", draft_id: 47, venue: "instagram", at: T0 });
+  m.claimed.add(47);
+  g.addPost("instagram", body, T0 - 3500);
+  const w2 = world({ journal: new Journal(journalPath()) });
+  await w2.poster.reconcile();
+  assert.equal(m.results.get(47)?.ok, true);
+  const listings = g.requests.filter((r) => r.path.endsWith(`/${IG}/media`) && r.method === "GET");
+  assert.ok(listings.length >= 3, "positive control: several listing pages were read");
+  assert.deepEqual(listings.filter((r) => new URLSearchParams(r.query).has("since")).length, 0);
+});
+
+test("app token: when configured it is used only for debug_token; the page token for everything else; a missing one refuses", async () => {
+  const w = world({ appToken: true });
+  const out = await w.poster.handle(claim(48, "With an app token", "facebook", covers(1)));
+  assert.equal(out.action, "posted");
+  assert.ok(g.debugAuth.length > 0);
+  assert.ok(g.debugAuth.every((a) => a === `Bearer ${APP_TOKEN}`));
+  const others = g.requests.filter((r) => r.path.startsWith(`/${VERSION}/`) && !r.path.endsWith("/debug_token"));
+  assert.ok(others.length > 0 && others.every((r) => r.auth === `Bearer ${TOKEN}`));
+  rmSync(join(dir.dir, "secrets", "app"));
+  const out2 = await world({ appToken: true }).poster.handle(claim(49, "No app token file", "facebook"));
+  assert.equal(out2.action === "refused" && out2.code, "token");
+  assert.match(out2.action === "refused" ? out2.detail : "", /no app token in .*secrets\/app/u);
+  assert.deepEqual(secretsSeen(w).concat([APP_TOKEN].filter((t) => JSON.stringify([...m.results.values()]).includes(t))), []);
+});
+
+test("instagram publishing limit: at the quota the draft is refused before anything is built; below it, it posts", async () => {
+  g.quotaUsage = 100;
+  const w = world();
+  const out = await w.poster.handle(claim(50, "At the limit", "instagram", covers(1)));
+  assert.equal(out.action === "refused" && out.code, "publish_limit");
+  assert.match(m.results.get(50)?.detail ?? "", /used 100 of its 100 posts per 24 h/u);
+  assert.equal(g.containers.size, 0);
+  assert.equal(g.hosted.size, 0);
+  g.quotaTotal = 50; // the quota is read from the answer, not assumed
+  g.quotaUsage = 50;
+  assert.equal((await w.poster.handle(claim(51, "Lower quota", "instagram", covers(1, 1)))).action, "refused");
+  g.quotaUsage = 49;
+  assert.equal((await w.poster.handle(claim(52, "Under the limit", "instagram", covers(1, 2)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(53, "Facebook has no such quota", "facebook", covers(1, 3)))).action, "posted");
+});
+
+test("a token without pages_show_list posts on both venues", async () => {
+  g.scopes = ALL_SCOPES.filter((x) => x !== "pages_show_list");
+  const w = world();
+  assert.equal((await w.poster.handle(claim(54, "No show list IG", "instagram", covers(1)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(55, "No show list FB", "facebook", covers(1, 1)))).action, "posted");
+});
+
+test("the media PUT never follows a redirect", async () => {
+  g.putRedirectTo = "/admin/social/elsewhere";
+  const w = world();
+  const out = await w.poster.handle(claim(56, "Redirected", "facebook", covers(1)));
+  assert.equal(out.action === "refused" && out.code, "media_host");
+  assert.equal(g.requests.filter((r) => r.path === "/admin/social/elsewhere").length, 0);
+  assert.equal(g.photos.size, 0);
+});
+
+test("the lease is renewed during a slow read-back", async () => {
+  g.publishDropAnswer = 1;
+  g.hideNewerFromListings = 100;
+  g.hideUntilMs = T0;
+  const w = world({ timing: { readbackTries: 3, readbackStepMs: 50_000 } });
+  const out = await w.poster.handle(claim(57, "Slow read-back", "instagram", covers(1)));
+  assert.equal(out.action, "unknown");
+  assert.ok(m.renewCalls.filter((id) => id === 57).length >= 1);
 });

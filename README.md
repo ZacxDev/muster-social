@@ -271,6 +271,7 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `meta.graph_version` | required | the pinned Graph API version, e.g. `v24.0` |
 | `meta.graph_url` | `https://graph.facebook.com` | |
 | `meta.token_file` or `meta.token_env` | one required | the access token's file (mode 0600) or environment variable |
+| `meta.app_token_file` or `meta.app_token_env` | none | an app access token, used only for `debug_token` |
 | `meta.media_host.put_url`, `.public_url` | required | URL templates with `{sha256}` (and `{ext}`) |
 | `meta.media_host.auth_header` | `Authorization` | |
 | `meta.media_host.auth_file` or `.auth_env` | none | the header's value |
@@ -284,15 +285,20 @@ browser for them, so they also run where there is none (a server).
 
 - **A token** with, per venue, these scopes (`debug_token` must list each):
   - `instagram`: `instagram_basic`, `instagram_content_publish`,
-    `pages_show_list`, `pages_read_engagement`;
-  - `facebook`: `pages_manage_posts`, `pages_show_list`, `pages_read_engagement`.
+    `pages_read_engagement`;
+  - `facebook`: `pages_manage_posts`, `pages_read_engagement`.
 
   Use a Page access token for the Page your Instagram professional account is
   linked to. It is read from a file (`meta.token_file`, mode 0600) or an
   environment variable (`meta.token_env`) each time it is used, never from the
   config or the command line, and it is never logged: it goes only in the
-  `Authorization` header (and as `debug_token`'s `input_token`), and is cut out
-  of every error text.
+  `Authorization` header, and is cut out of every error text. The one place it
+  appears in a URL is `debug_token`'s `input_token`, which that endpoint
+  requires.
+- **Optionally, an app access token** (`meta.app_token_file` or
+  `meta.app_token_env`), used for nothing but calling `debug_token` on the
+  token above, the caller Meta documents for it. Without one, the token
+  inspects itself.
 - **A media host.** The Graph API fetches each image by URL, so the plugin
   first PUTs the approved bytes to `meta.media_host.put_url` (with the header
   `auth_header`, its value from `auth_file` or `auth_env`), then GETs them back
@@ -312,6 +318,7 @@ browser for them, so they also run where there is none (a server).
 "meta": {
   "graph_version": "v24.0",
   "token_env": "META_GRAPH_TOKEN",
+  "app_token_env": "META_APP_TOKEN",
   "media_host": {
     "put_url": "https://media.example.com/admin/social/{sha256}.{ext}",
     "public_url": "https://media.example.com/social/{sha256}.{ext}",
@@ -328,25 +335,32 @@ token that is missing, invalid, expired or lacks a scope **refuses** the draft
 and names what is missing; a Graph API that cannot be reached only defers the
 verdict. On the claim, before anything is made:
 
-1. the token check again, and no post with exactly this text on the account
-   since the start of the day (UTC). One there refuses the draft
+1. the token check again; on Instagram, the account's publishing quota
+   (`content_publishing_limit`, 100 posts per 24 hours as Meta reports it): at
+   the quota, or when it cannot be read, the draft is refused
+   (`publish_limit`); and no post with exactly this text on the account since
+   the start of the day (UTC). One there refuses the draft
    (`duplicate_present`); a listing that cannot be read in full refuses it too
-   (`page_not_loaded`);
+   (`page_not_loaded`). Listings are read newest first by cursor, with no
+   `since` (with it the Graph API pages by time and offers no cursor), and
+   filtered by time here;
 2. each image is PUT to the media host and read back;
 3. **Instagram**: one container per image (`is_carousel_item` for a
    carousel), then the carousel container with the caption, each polled until
-   `FINISHED`. A set with an `ERROR` or `EXPIRED` container is rebuilt from
+   `FINISHED` (every 5 s, for up to 5 minutes). A set with an `ERROR` or `EXPIRED` container is rebuilt from
    scratch (twice at most), else refused (`container_error`).
    **Facebook**: one unpublished photo per image (`/photos`, `published=false`).
 4. the gate: the journal's `open` record is written and fsynced, then the one
    irreversible call is made: `media_publish`, or `/feed` with `message` and
    `attached_media`;
-5. read back: the new post by the id the call returned, else by its text.
+5. read back: the new post by the id the call returned (that post is ours,
+   so it is `posted` even if Meta shows its text differently; the difference
+   is logged), else, when the call failed or returned no id, by its text.
 
 Everything before step 4 is reversible: unpublished containers and photos are
-never shown. While steps 2 and 3 run, the claim's lease is renewed
-(`/plugin/v1/drafts/{id}/renew`, at most every 45 s), so a slow carousel is not
-refused for its lease.
+never shown. The media PUT never follows a redirect. While steps 2, 3 and 5
+run, the claim's lease is renewed (`/plugin/v1/drafts/{id}/renew`, at most
+every 45 s), so a slow carousel is not refused for its lease.
 
 ### An unknown outcome is adopted, or stays unknown
 
@@ -363,7 +377,8 @@ or you resolve it (`muster-social resolve`). muster marks the claim
 unconfirmed when its lease lapses and escalates it to you.
 
 The text is posted exactly as approved: nothing is appended, so adoption can
-match it.
+match it. For the same reason a body must not be empty, start or end with
+whitespace, or hold a carriage return.
 
 ### Rules
 
@@ -372,9 +387,12 @@ match it.
 | length | 2,200 characters | 63,206 characters |
 | hashtags | at most 30 | |
 | media | 1 to 10 JPEG images, each at most 8 MiB, aspect ratio 4:5 to 1.91:1 | 0 to 10 JPEG or PNG images, each at most 10 MiB |
+| text | not empty; no leading or trailing whitespace; no `\r` | same |
 | target | new posts only | new posts only |
 
-muster's own upload cap (5 MiB per image) also applies.
+muster's own upload cap (5 MiB per image) also applies. muster's venue rules
+(`internal/plugins/venue_rules.go`), which refuse a draft when it is filed,
+own these limits; the plugin keeps its copy as the last word at send time.
 
 ## Unverified live
 

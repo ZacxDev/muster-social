@@ -82,6 +82,10 @@ export interface SiteLimits {
   /** Byte caps per medium kind. */
   maxImageBytes: number;
   maxVideoBytes: number;
+  /** The body must be posted byte for byte as approved: no leading or
+   * trailing whitespace and no \r, which an API may strip or rewrite (the
+   * read-back and adoption match the text exactly). */
+  exactText?: boolean;
   /** A post needs at least this many media (Instagram: 1). */
   minMedia?: number;
   /** At most this many `#hashtags` in the body (Instagram: 30). */
@@ -140,7 +144,8 @@ export type RefusalCode =
   | "attach_failed"
   | "token"
   | "media_host"
-  | "container_error";
+  | "container_error"
+  | "publish_limit";
 
 export interface SessionState {
   signedIn: boolean;

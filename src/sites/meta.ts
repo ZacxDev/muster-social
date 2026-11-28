@@ -25,18 +25,22 @@ import {
 
 export type MetaVenue = "instagram" | "facebook";
 
-/** The scopes each venue's calls need (Meta's reference for each edge). The
- * design named four; pages_read_engagement is also required, by Meta, to
- * create Instagram containers, to post to a Page feed, and to list a Page's
- * posts (the duplicate check and adoption read them). */
+/** The scopes each venue's calls need (Meta's reference for each edge).
+ * pages_read_engagement is required by Meta to create Instagram containers,
+ * to post to a Page feed, and to list a Page's posts (the duplicate check and
+ * adoption read them). pages_show_list is not: no call here lists the user's
+ * Pages, so requiring it could only refuse a token that works. */
 export const REQUIRED_SCOPES: Readonly<Record<MetaVenue, readonly string[]>> = Object.freeze({
-  instagram: ["instagram_basic", "instagram_content_publish", "pages_show_list", "pages_read_engagement"],
-  facebook: ["pages_manage_posts", "pages_show_list", "pages_read_engagement"],
+  instagram: ["instagram_basic", "instagram_content_publish", "pages_read_engagement"],
+  facebook: ["pages_manage_posts", "pages_read_engagement"],
 });
 
 /** At most this many media in one post (an Instagram carousel's children). */
 export const MAX_CAROUSEL = 10;
 
+// These rules are the plugin's own last word at send time. Their owner is
+// muster's venue rules (internal/plugins/venue_rules.go), which refuse a draft
+// when it is filed; keep the two in step, and change muster's first.
 export const INSTAGRAM_LIMITS: SiteLimits = Object.freeze({
   maxLength: { post: 2200, reply: 0 },
   lengthRule: "code-points",
@@ -44,7 +48,8 @@ export const INSTAGRAM_LIMITS: SiteLimits = Object.freeze({
   maxImages: { post: MAX_CAROUSEL, reply: 0 },
   maxVideos: { post: 0, reply: 0 },
   mixMedia: false,
-  emptyBodyWithMedia: true,
+  emptyBodyWithMedia: false, // as on Facebook: adoption matches by text, so the text must say something
+  exactText: true,
   maxImageBytes: 8 * 1024 * 1024,
   maxVideoBytes: 0,
   minMedia: 1,
@@ -59,7 +64,8 @@ export const FACEBOOK_LIMITS: SiteLimits = Object.freeze({
   maxImages: { post: MAX_CAROUSEL, reply: 0 },
   maxVideos: { post: 0, reply: 0 },
   mixMedia: false,
-  emptyBodyWithMedia: true,
+  emptyBodyWithMedia: false, // adoption matches by exact text: an empty caption cannot be told apart
+  exactText: true,
   maxImageBytes: 10 * 1024 * 1024,
   maxVideoBytes: 0,
 }) as SiteLimits;
@@ -82,8 +88,8 @@ export interface MetaTiming {
 
 export const DEFAULT_META_TIMING: MetaTiming = Object.freeze({
   requestTimeoutMs: 30_000,
-  pollStepMs: 2_000,
-  pollTimeoutMs: 60_000,
+  pollStepMs: 5_000,
+  pollTimeoutMs: 300_000,
   rebuilds: 2,
   readbackTries: 3,
   readbackStepMs: 3_000,
@@ -171,7 +177,7 @@ export class Graph {
   /** Remove any secret this module knows from a text. */
   redact(s: string): string {
     let out = s;
-    for (const ref of [this.d.cfg.token, this.d.cfg.media_host.auth]) {
+    for (const ref of [this.d.cfg.token, this.d.cfg.app_token, this.d.cfg.media_host.auth]) {
       if (!ref) continue;
       let v: string | null = null;
       try {
@@ -190,8 +196,8 @@ export class Graph {
     return u.toString();
   }
 
-  async call(method: "GET" | "POST", path: string, params: Record<string, string> = {}): Promise<Json> {
-    const token = this.token();
+  async call(method: "GET" | "POST", path: string, params: Record<string, string> = {}, bearer?: string): Promise<Json> {
+    const token = bearer ?? this.token();
     if (!token) throw new GraphError(`no Graph API token in ${describeSecret(this.d.cfg.token)}`, 0, null, false);
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
     let url: string;
@@ -225,11 +231,19 @@ export class Graph {
     throw new GraphError(this.redact(`${method} ${path}: ${res.status} ${msg}`), res.status, code, transient);
   }
 
-  /** debug_token on our own token. */
+  /** debug_token on our own token. It is inspected with the app token when
+   * one is configured (Meta's documented caller of debug_token), else with
+   * itself. The app token is used for nothing else. */
   async debugToken(): Promise<Json> {
     const token = this.token();
     if (!token) throw new GraphError(`no Graph API token in ${describeSecret(this.d.cfg.token)}`, 0, null, false);
-    return this.call("GET", "/debug_token", { input_token: token });
+    let inspector = token;
+    if (this.d.cfg.app_token) {
+      const app = (this.d.readSecret ?? readSecretDefault)(this.d.cfg.app_token);
+      if (!app) throw new GraphError(`no app token in ${describeSecret(this.d.cfg.app_token)}`, 0, null, false);
+      inspector = app;
+    }
+    return this.call("GET", "/debug_token", { input_token: token }, inspector);
   }
 
   /** PUT the bytes to the media host, then GET them back from the public URL
@@ -248,7 +262,7 @@ export class Graph {
     const putUrl = fill(mh.put_url);
     const publicUrl = fill(mh.public_url);
     try {
-      const put = await this.fetchFn(putUrl, { method: "PUT", headers, body: m.bytes as unknown as BodyInit, signal: AbortSignal.timeout(this.timing.requestTimeoutMs) });
+      const put = await this.fetchFn(putUrl, { method: "PUT", headers, body: m.bytes as unknown as BodyInit, redirect: "error", signal: AbortSignal.timeout(this.timing.requestTimeoutMs) });
       await put.arrayBuffer().catch(() => undefined);
       if (put.status < 200 || put.status >= 300) throw new Error(`PUT ${m.ref}: the media host answered ${put.status}`);
       const got = await this.fetchFn(publicUrl, { signal: AbortSignal.timeout(this.timing.requestTimeoutMs) });
@@ -263,12 +277,15 @@ export class Graph {
   }
 
   /** List an edge newest first, following `after` cursors (never a URL the
-   * server hands back), until an item older than `sinceMs` or the end. */
+   * server hands back), until an item older than `sinceMs` or the end. No
+   * `since` is sent: with it the Graph API pages by time (`next` links, no
+   * cursors), so the time filter is applied here instead. A `next` link with
+   * no cursor to follow is an INCOMPLETE listing, never the end. */
   async listSince(path: string, fields: string, timeField: string, sinceMs: number): Promise<{ items: Json[]; complete: boolean }> {
     const items: Json[] = [];
     let after: string | null = null;
     for (let page = 0; page < this.timing.maxPages; page++) {
-      const params: Record<string, string> = { fields, limit: "50", since: String(Math.floor(sinceMs / 1000)) };
+      const params: Record<string, string> = { fields, limit: "50" };
       if (after) params["after"] = after;
       const r = await this.call("GET", path, params);
       const data = Array.isArray(r["data"]) ? (r["data"] as Json[]) : null;
@@ -284,7 +301,8 @@ export class Graph {
       }
       const next = (r["paging"] as { cursors?: { after?: unknown }; next?: unknown } | undefined);
       const cursor = typeof next?.cursors?.after === "string" ? next.cursors.after : null;
-      if (older || !next?.next || !cursor) return { items, complete: true };
+      if (older || !next?.next) return { items, complete: true };
+      if (!cursor) return { items, complete: false }; // more exists, but no cursor to reach it
       after = cursor;
     }
     return { items, complete: false };
@@ -369,13 +387,16 @@ async function readBack(g: Graph, d: MetaDeps, T: MetaTiming, venue: MetaVenue, 
   const errors: string[] = [];
   for (let i = 0; i < T.readbackTries; i++) {
     if (i > 0) await d.sleep(T.readbackStepMs);
+    if (i > 0) await ctx.keepAlive();
     if (id) {
       try {
+        // The id OUR call returned is our post, whatever text Meta shows for
+        // it: posted. A text that differs is logged, never searched past.
         const p = await g.call("GET", `/${id}`, { fields: ig ? "id,caption,permalink" : "id,message,permalink_url" });
-        if (sha256Hex(String(p[ig ? "caption" : "message"] ?? "")) === ctx.bodySha256) {
-          return { phase: "clicked", state: "posted", ref: String(p[ig ? "permalink" : "permalink_url"] ?? "") || id, detail: `${venue} post ${id} read back` };
-        }
-        errors.push(`post ${id} does not hold the approved text`);
+        const same = sha256Hex(String(p[ig ? "caption" : "message"] ?? "")) === ctx.bodySha256;
+        if (!same) ctx.log(`${venue}: post ${id} reads back with a text other than the approved body`);
+        return { phase: "clicked", state: "posted", ref: String(p[ig ? "permalink" : "permalink_url"] ?? "") || id,
+          detail: `${venue} post ${id} read back${same ? "" : " (its text differs from the approved body)"}` };
       } catch (e) {
         errors.push(errText(e));
       }
@@ -392,11 +413,34 @@ async function readBack(g: Graph, d: MetaDeps, T: MetaTiming, venue: MetaVenue, 
 async function preflight(g: Graph, d: MetaDeps, venue: MetaVenue, ctx: ApiPostContext): Promise<PostOutcome | null> {
   const acct = await checkAccount(g, venue, ctx.account, d.now());
   if (!acct.ok) return refused("token", acct.detail);
+  if (venue === "instagram") {
+    const lim = await publishingLimit(g, ctx.account);
+    if (!lim.ok) return refused("publish_limit", lim.detail);
+  }
   const since = startOfUtcDay(d.now());
   const dup = await findPost(g, venue, ctx.account, ctx.bodySha256, since);
   if (dup.state === "found") return refused("duplicate_present", `an identical ${venue} post is already up today (${dup.ref}); not posted twice`);
   if (dup.state === "unsure") return refused("page_not_loaded", `could not rule out an identical ${venue} post today: ${dup.detail}`);
   return null;
+}
+
+/** Instagram's rolling publishing quota (100 posts per 24 hours): refuse at
+ * the limit, and when it cannot be read, rather than make a post Meta would
+ * refuse after the gate (an unknown outcome). */
+async function publishingLimit(g: Graph, account: string): Promise<{ ok: true } | { ok: false; detail: string }> {
+  let r: Json;
+  try {
+    r = await g.call("GET", `/${account}/content_publishing_limit`, { fields: "quota_usage,config" });
+  } catch (e) {
+    return { ok: false, detail: `instagram: the publishing limit could not be read: ${errText(e)}` };
+  }
+  const row = (Array.isArray(r["data"]) ? r["data"][0] : undefined) as { quota_usage?: unknown; config?: { quota_total?: unknown; quota_duration?: unknown } } | undefined;
+  const used = row?.quota_usage;
+  if (typeof used !== "number") return { ok: false, detail: "instagram: the publishing limit answer has no quota_usage" };
+  const total = typeof row?.config?.quota_total === "number" ? row.config.quota_total : 100;
+  const hours = typeof row?.config?.quota_duration === "number" ? Math.round(row.config.quota_duration / 3600) : 24;
+  if (used >= total) return { ok: false, detail: `instagram: the account used ${used} of its ${total} posts per ${hours} h; not posted` };
+  return { ok: true };
 }
 
 async function hostAll(g: Graph, ctx: ApiPostContext): Promise<string[] | PostOutcome> {

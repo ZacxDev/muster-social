@@ -109,6 +109,19 @@ const MUTANTS = [
   ["MM22-token-in-header-not-url", "src/sites/meta.ts", "url = this.url(path, params);", "url = this.url(path, { ...params, access_token: token });", "test/meta.test.ts", "the token never appears"],
   ["MM23-redact", "src/sites/meta.ts", "if (v && v.length >= 4) out = out.split(v).join(\"[redacted]\");", "", "test/meta.test.ts", "the token never appears"],
   ["MM24-ig-aspect", "src/rules.ts", "if (r < min || r > max) {", "if (false) {", "test/meta.test.ts", "instagram media rules"],
+  // --- round-1 audit fixes ---
+  ["MM25-readback-own-id-is-posted", "src/sites/meta.ts", "        if (!same) ctx.log(", "        if (!same) throw new Error(\"text differs\");\n        if (!same) ctx.log(", "test/meta.test.ts", "read-back: a GET of the id our own call returned"],
+  ["MM26-exact-text-rule", "src/rules.ts", "if (L.exactText && (", "if (false && (", "test/meta.test.ts", "leading or trailing whitespace, or a carriage return"],
+  ["MM27-fb-empty-body", "src/sites/meta.ts", "emptyBodyWithMedia: false, // adoption matches by exact text", "emptyBodyWithMedia: true, // adoption matches by exact text", "test/meta.test.ts", "API venues refuse an empty body"],
+  ["MM27b-ig-empty-body", "src/sites/meta.ts", "emptyBodyWithMedia: false, // as on Facebook", "emptyBodyWithMedia: true, // as on Facebook", "test/meta.test.ts", "API venues refuse an empty body"],
+  ["MM28-listing-sends-no-since", "src/sites/meta.ts", "const params: Record<string, string> = { fields, limit: \"50\" };", "const params: Record<string, string> = { fields, limit: \"50\", since: String(Math.floor(sinceMs / 1000)) };", "test/meta.test.ts", "listings: no `since` is sent"],
+  ["MM29-next-without-cursor-incomplete", "src/sites/meta.ts", "if (!cursor) return { items, complete: false };", "if (!cursor) return { items, complete: true };", "test/meta.test.ts", "listings: no `since` is sent"],
+  ["MM30-app-token-for-debug", "src/sites/meta.ts", "      inspector = app;", "      void app;", "test/meta.test.ts", "app token: when configured"],
+  ["MM31-publish-limit-at-quota", "src/sites/meta.ts", "if (used >= total) return { ok: false", "if (false) return { ok: false", "test/meta.test.ts", "instagram publishing limit"],
+  ["MM32-publish-limit-quota-read", "src/sites/meta.ts", "const total = typeof row?.config?.quota_total === \"number\" ? row.config.quota_total : 100;", "const total = 100;", "test/meta.test.ts", "instagram publishing limit"],
+  ["MM33-publish-limit-checked", "src/sites/meta.ts", "if (!lim.ok) return refused(\"publish_limit\", lim.detail);", "if (false) return refused(\"publish_limit\", lim.detail);", "test/meta.test.ts", "instagram publishing limit"],
+  ["MM34-put-no-redirect", "src/sites/meta.ts", "redirect: \"error\", ", "", "test/meta.test.ts", "the media PUT never follows a redirect"],
+  ["MM35-renew-during-readback", "src/sites/meta.ts", "    if (i > 0) await ctx.keepAlive();\n", "\n", "test/meta.test.ts", "the lease is renewed during a slow read-back"],
   ["M39-config-unknown-keys", "src/config.ts", "for (const k of Object.keys(obj)) if (!allowed.has(k)) throw", "for (const k of Object.keys(obj)) if (false) throw", "test/config.test.ts", "unknown keys are refused"],
 ];
 

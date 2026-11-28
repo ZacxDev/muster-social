@@ -49,6 +49,10 @@ export function checkDraft(d: DraftForRules, adapter: AdapterBase | undefined,
     if (m.length) out.push({ rule: "mention", detail: `the body would tag ${m.map((x) => "@" + x).join(", ")}; mentions are off for ${d.venue}` });
   }
 
+  if (L.exactText && (d.body !== d.body.trim() || d.body.includes("\r"))) {
+    out.push({ rule: "exact-text", detail: `the body has leading or trailing whitespace or a carriage return; ${d.venue} posts are matched by their exact text` });
+  }
+
   const empty = d.body.trim() === "";
   if (empty && !(L.emptyBodyWithMedia && d.media.length > 0)) {
     out.push({ rule: "empty", detail: d.media.length ? `${d.venue} needs text beside media` : "the body is empty" });

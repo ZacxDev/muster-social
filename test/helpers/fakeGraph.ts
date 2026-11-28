@@ -12,6 +12,7 @@ import type { AddressInfo } from "node:net";
 
 export const VERSION = "v24.0";
 export const TOKEN = "EAAfaketoken0123456789abcdef";
+export const APP_TOKEN = "1234567890|fakeappsecret0123456789";
 export const MEDIA_AUTH = "Bearer media-secret-0123456789";
 export const IG = "17841400000000001";
 export const PAGE = "100000000000001";
@@ -70,6 +71,19 @@ export class FakeGraph {
   hideUntilMs = 0;
   serveOtherBytes = false;
   pageSize = 50;
+  /** Page listings by time (next/previous links, NO cursors), as the Graph API
+   * does when a listing is asked with `since`/`until`. Also on whenever a
+   * request carries `since`. */
+  timePaging = false;
+  /** Instagram's content_publishing_limit answer. */
+  quotaUsage = 0;
+  quotaTotal = 100;
+  /** The media host answers PUT with a redirect to this path instead. */
+  putRedirectTo: string | null = null;
+  /** A post read back by id shows this text instead of its own. */
+  readBackText: string | null = null;
+  /** The bearer each debug_token call carried. */
+  debugAuth: (string | undefined)[] = [];
   /** Where the poster's journal lives, to record what it held at publish time. */
   journalPath: string | null = null;
   draftForText = new Map<string, number>();
@@ -162,6 +176,12 @@ export class FakeGraph {
     // ---- the media host ----
     const put = /^\/admin\/social\/([0-9a-f]{64})\.(jpg|png)$/u.exec(u.pathname);
     if (put && method === "PUT") {
+      if (this.putRedirectTo) {
+        res.statusCode = 307;
+        res.setHeader("Location", this.putRedirectTo);
+        res.end();
+        return;
+      }
       if (req.headers["x-media-auth"] !== MEDIA_AUTH) return this.send(res, 401, { error: "no" });
       const sha = createHash("sha256").update(raw).digest("hex");
       if (sha !== put[1]) return this.send(res, 400, { error: "hash" });
@@ -184,7 +204,9 @@ export class FakeGraph {
     const q = u.searchParams;
 
     if (path === "/debug_token" && method === "GET") {
-      if (req.headers.authorization !== `Bearer ${TOKEN}` || q.get("input_token") !== TOKEN) return this.err(res, 400, "Invalid OAuth access token", 190);
+      this.debugAuth.push(req.headers.authorization);
+      const by = req.headers.authorization;
+      if ((by !== `Bearer ${TOKEN}` && by !== `Bearer ${APP_TOKEN}`) || q.get("input_token") !== TOKEN) return this.err(res, 400, "Invalid OAuth access token", 190);
       return this.send(res, 200, { data: { app_id: "1", type: "PAGE", is_valid: this.tokenValid, expires_at: this.tokenExpiresAt, scopes: this.scopes,
         ...(this.tokenValid ? {} : { error: { message: "Session has expired", code: 190 } }) } });
     }
@@ -225,6 +247,10 @@ export class FakeGraph {
         polls: 0, script, published: false, ...(imageUrl ? { imageUrl } : {}), ...(caption !== null ? { caption } : {}),
       });
       return this.send(res, 200, { id });
+    }
+    if (path === `/${IG}/content_publishing_limit` && method === "GET") {
+      if (need("instagram_content_publish")) return;
+      return this.send(res, 200, { data: [{ quota_usage: this.quotaUsage, config: { quota_total: this.quotaTotal, quota_duration: 86400 } }] });
     }
     if (path === `/${IG}/media_publish` && method === "POST") {
       if (need("instagram_content_publish")) return;
@@ -304,9 +330,10 @@ export class FakeGraph {
       }
       const p = this.posts.find((x) => x.id === id);
       if (p) {
+        const text = this.readBackText ?? p.text;
         return this.send(res, 200, p.venue === "instagram"
-          ? { id, caption: p.text, permalink: p.permalink }
-          : { id, message: p.text, permalink_url: p.permalink });
+          ? { id, caption: text, permalink: p.permalink }
+          : { id, message: text, permalink_url: p.permalink });
       }
       return this.err(res, 400, "Unsupported get request");
     }
@@ -322,6 +349,15 @@ export class FakeGraph {
     if (this.hideNewerFromListings > 0) {
       this.hideNewerFromListings--;
       all = all.filter((p) => p.at < this.hideUntilMs);
+    }
+    if (this.timePaging || q.has("since")) {
+      // time-based paging: the first page, and links only (no cursors)
+      const page = all.slice(0, this.pageSize);
+      const more = this.pageSize < all.length;
+      const data = page.map((p) => venue === "instagram"
+        ? { id: p.id, caption: p.text, timestamp: this.time(p.at), permalink: p.permalink }
+        : { id: p.id, message: p.text, created_time: this.time(p.at), permalink_url: p.permalink });
+      return this.send(res, 200, { data, paging: { previous: "https://example.invalid/prev?since=1", ...(more ? { next: "https://example.invalid/next?until=1" } : {}) } });
     }
     const start = Number(q.get("after") ?? "0");
     const page = all.slice(start, start + this.pageSize);
