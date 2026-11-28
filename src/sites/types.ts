@@ -1,9 +1,9 @@
 // The seam between the poster and a site: a small browser driver (real one in
 // src/browser/playwright.ts, fake one in the tests) and the per-site adapter.
 
-export type Venue = "x" | "linkedin";
+export type Venue = "x" | "linkedin" | "instagram" | "facebook";
 
-export const VENUES: readonly Venue[] = ["x", "linkedin"];
+export const VENUES: readonly Venue[] = ["x", "linkedin", "instagram", "facebook"];
 
 export function isVenue(v: string): v is Venue {
   return (VENUES as readonly string[]).includes(v);
@@ -82,6 +82,16 @@ export interface SiteLimits {
   /** Byte caps per medium kind. */
   maxImageBytes: number;
   maxVideoBytes: number;
+  /** The body must be posted byte for byte as approved: no leading or
+   * trailing whitespace and no \r, which an API may strip or rewrite (the
+   * read-back and adoption match the text exactly). */
+  exactText?: boolean;
+  /** A post needs at least this many media (Instagram: 1). */
+  minMedia?: number;
+  /** At most this many `#hashtags` in the body (Instagram: 30). */
+  maxHashtags?: number;
+  /** Every image's width / height must lie in [min, max] (Instagram: 4:5 to 1.91:1). */
+  imageAspect?: { min: number; max: number };
 }
 
 /** The single gate to the irreversible click. The poster builds it: it writes
@@ -131,7 +141,11 @@ export type RefusalCode =
   | "button_disabled"
   | "duplicate_present"
   | "page_not_loaded"
-  | "attach_failed";
+  | "attach_failed"
+  | "token"
+  | "media_host"
+  | "container_error"
+  | "publish_limit";
 
 export interface SessionState {
   signedIn: boolean;
@@ -139,11 +153,17 @@ export interface SessionState {
   detail: string;
 }
 
-export interface SiteAdapter {
+/** What every adapter kind shares: the sending rules run on these. */
+export interface AdapterBase {
   venue: Venue;
   limits: SiteLimits;
   /** Parse a target's ref into the site's id; null with a reason if malformed. */
   parseTarget(t: OutboundTarget): { ok: true; kind: TargetKind; ref: string } | { ok: false; detail: string };
+}
+
+/** A browser-driven adapter (X, LinkedIn). */
+export interface SiteAdapter extends AdapterBase {
+  kind?: "browser";
   /** Load the site and report who is signed in. Never types or clicks. */
   checkSession(driver: BrowserDriver): Promise<SessionState>;
   /** Post one approved draft. Every check before the gate; read-back after. */
@@ -158,4 +178,71 @@ export interface SiteAdapter {
 
 export function refused(code: RefusalCode, detail: string): Refused {
   return { phase: "refused", code, detail };
+}
+
+// --- the API adapter kind: no browser -----------------------------------------
+
+/** A medium for an API adapter: the bytes that were hashed, in memory. */
+export interface ApiMedia {
+  ref: string;
+  bytes: Uint8Array;
+  contentType: string;
+  size: number;
+  sha256: string;
+}
+
+/** The single gate to the irreversible API call. The poster builds it: it
+ * refuses once the claim's lease is nearly spent, writes the attempt journal's
+ * `open` record (fsync), and only then runs `call`, once. A second call throws.
+ * Everything an adapter does before it is reversible (uploads, unpublished
+ * containers); the call it wraps is the one that makes the post public.
+ *
+ * It THROWS only when it refuses to arm (nothing was called): let that throw
+ * through. Once armed, the call's own failure is RETURNED, never thrown, so an
+ * adapter cannot mistake "the call failed" for "nothing was sent". */
+export type ApiSubmitGate = <T>(call: () => Promise<T>) => Promise<{ ok: true; value: T } | { ok: false; error: unknown }>;
+
+export interface ApiPostContext {
+  body: string;
+  /** sha256 of the approved body (the read-back matches captions by it). */
+  bodySha256: string;
+  media: ApiMedia[];
+  target: { kind: TargetKind; ref: string };
+  /** The account the owner configured for this venue (an id). */
+  account: string;
+  submit: ApiSubmitGate;
+  /** Renew muster's claim lease while slow, reversible work runs (best effort). */
+  keepAlive: () => Promise<void>;
+  log: (msg: string) => void;
+}
+
+/** The account check: `permanent` problems (no token, a token that is invalid,
+ * expired or missing a scope, the wrong account) refuse a draft; others (the
+ * API could not be reached) only defer its verdict. */
+export type AccountCheck =
+  | { ok: true; detail: string }
+  | { ok: false; permanent: boolean; detail: string };
+
+/** A search for a post this plugin may already have made. */
+export type FindResult =
+  | { state: "found"; ref: string; detail: string }
+  | { state: "none"; detail: string }
+  /** More than one match, or the listing could not be read in full. */
+  | { state: "unsure"; detail: string };
+
+export interface ApiAdapter extends AdapterBase {
+  kind: "api";
+  /** The token is valid, holds this venue's scopes, and reaches the account. */
+  checkAccount(account: string): Promise<AccountCheck>;
+  /** Post one approved draft. Every check before the gate; read-back after. */
+  post(ctx: ApiPostContext): Promise<PostOutcome>;
+  /** Find the account's own post whose text hashes to `bodySha256`, made at or
+   * after `sinceMs`. Used to adopt a post whose outcome was unknown. */
+  findPost(account: string, bodySha256: string, sinceMs: number): Promise<FindResult>;
+}
+
+export type Adapter = SiteAdapter | ApiAdapter;
+
+export function isApiAdapter(a: Adapter | undefined): a is ApiAdapter {
+  return a?.kind === "api";
 }

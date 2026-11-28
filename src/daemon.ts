@@ -39,6 +39,8 @@ export async function runLoop(d: DaemonDeps): Promise<void> {
       if (!gate.ready) {
         if (gate.reason !== lastHold) d.log(`not claiming: ${gate.reason}`);
         lastHold = gate.reason;
+        // An API venue's unknown outcome may be adopted meanwhile (throttled in the poster).
+        await d.poster.reconcile();
         await d.sleep(Math.min(gate.waitMs, d.checkIntervalMs));
         continue;
       }

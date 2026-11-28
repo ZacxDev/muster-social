@@ -5,7 +5,9 @@
 //   claimed  -> the draft was handed to us (nothing done yet)
 //   refused  -> we decided not to send it; nothing was clicked
 //   open     -> written and fsynced IMMEDIATELY BEFORE the click
-//   outcome  -> after the click: posted | unknown (never "failed")
+//   outcome  -> after the click: posted | unknown (never "failed"). An API
+//               venue's unknown may later be followed by an `adopted` posted
+//               outcome: the last outcome wins.
 //   resolved -> the owner settled an open/unknown attempt by hand
 //   reported -> muster recorded our result
 //
@@ -21,7 +23,7 @@ export type JournalRecord =
   | { t: "claimed"; draft_id: number; venue: string; target_kind: string; target_ref: string; body_sha256: string; at: number }
   | { t: "refused"; draft_id: number; code: string; detail: string; at: number }
   | { t: "open"; draft_id: number; venue: string; at: number }
-  | { t: "outcome"; draft_id: number; state: "posted" | "unknown"; ref?: string; detail: string; at: number }
+  | { t: "outcome"; draft_id: number; state: "posted" | "unknown"; ref?: string; detail: string; at: number; adopted?: boolean }
   | { t: "resolved"; draft_id: number; as: "posted" | "not_posted"; ref?: string; note?: string; at: number }
   | { t: "reported"; draft_id: number; ok: boolean; status: string; at: number };
 

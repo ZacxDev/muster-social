@@ -13,7 +13,8 @@ import { runLoop, isFatal } from "./daemon.ts";
 import { pair } from "./pairing.ts";
 import { makeXAdapter } from "./sites/x.ts";
 import { makeLinkedinAdapter } from "./sites/linkedin.ts";
-import type { SiteAdapter, Venue } from "./sites/types.ts";
+import { makeMetaAdapter } from "./sites/meta.ts";
+import type { Adapter, Venue } from "./sites/types.ts";
 
 const USAGE = `usage: muster-social <command> [--config <path>]
 
@@ -39,10 +40,14 @@ function readToken(path: string): string {
   return t;
 }
 
-function adaptersFor(cfg: Config): Partial<Record<Venue, SiteAdapter>> {
-  const out: Partial<Record<Venue, SiteAdapter>> = {};
+function adaptersFor(cfg: Config): Partial<Record<Venue, Adapter>> {
+  const out: Partial<Record<Venue, Adapter>> = {};
   if (cfg.sites.x?.enabled) out.x = makeXAdapter();
   if (cfg.sites.linkedin?.enabled) out.linkedin = makeLinkedinAdapter();
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  for (const v of ["instagram", "facebook"] as const) {
+    if (cfg.sites[v]?.enabled && cfg.meta) out[v] = makeMetaAdapter(v, { cfg: cfg.meta, now: Date.now, sleep });
+  }
   return out;
 }
 

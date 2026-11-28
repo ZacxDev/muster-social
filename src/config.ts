@@ -29,6 +29,37 @@ export interface BrowserConfig {
   headless: boolean;
 }
 
+/** Where the Graph API adapter finds its secrets and its media host. Secrets
+ * are named by a file path or an environment variable, never by value, and
+ * never on the command line. */
+export interface SecretRef {
+  file?: string;
+  env?: string;
+}
+
+export interface MediaHostConfig {
+  /** PUT target per medium; `{sha256}` and `{ext}` are filled in. */
+  put_url: string;
+  /** The public URL the same bytes are served at (the publisher fetches it). */
+  public_url: string;
+  /** The header that carries the media host's credential. */
+  auth_header: string;
+  /** The header's value (a file or an env var); none = no credential sent. */
+  auth?: SecretRef;
+}
+
+export interface MetaConfig {
+  /** The pinned Graph API version, e.g. "v24.0". Required: never a moving default. */
+  graph_version: string;
+  graph_url: string;
+  /** The access token: a Page access token for the Page the Instagram account is linked to. */
+  token: SecretRef;
+  /** Optional: an app access token, used ONLY to call debug_token on `token`.
+   * Without it, `token` inspects itself. */
+  app_token?: SecretRef;
+  media_host: MediaHostConfig;
+}
+
 export interface Config {
   server_url: string;
   allow_insecure_http: boolean;
@@ -42,6 +73,8 @@ export interface Config {
   check_interval_seconds: number;
   browser: BrowserConfig;
   sites: Partial<Record<Venue, SiteConfig>>;
+  /** Present when instagram or facebook is configured. */
+  meta?: MetaConfig;
 }
 
 export function defaultConfigPath(): string {
@@ -71,10 +104,13 @@ function defaults(): Omit<Config, "server_url"> {
 }
 
 const TOP = new Set(["server_url", "allow_insecure_http", "token_file", "state_dir", "media_root", "claim_wait_seconds",
-  "check_session", "check_interval_seconds", "browser", "sites"]);
+  "check_session", "check_interval_seconds", "browser", "sites", "meta"]);
+const META = new Set(["graph_version", "graph_url", "token_file", "token_env", "app_token_file", "app_token_env", "media_host"]);
+const MEDIA_HOST = new Set(["put_url", "public_url", "auth_header", "auth_file", "auth_env"]);
+export const META_VENUES: readonly Venue[] = ["instagram", "facebook"];
 const BROWSER = new Set(["user_data_dir", "channel", "executable_path", "headless"]);
 const SITE = new Set(["enabled", "account", "min_gap_seconds", "allow_mentions", "max_length"]);
-const SITE_DEFAULT_GAP: Record<Venue, number> = { x: 900, linkedin: 1800 };
+const SITE_DEFAULT_GAP: Record<Venue, number> = { x: 900, linkedin: 1800, instagram: 3600, facebook: 3600 };
 
 function unknownKeys(obj: Record<string, unknown>, allowed: Set<string>, where: string): void {
   for (const k of Object.keys(obj)) if (!allowed.has(k)) throw new Error(`config: unknown key ${where}${k}`);
@@ -120,13 +156,18 @@ export function parseConfig(raw: unknown): Config {
   if (!isObj(sitesRaw)) throw new Error("config: sites is an object");
   const sites: Partial<Record<Venue, SiteConfig>> = {};
   for (const [name, sv] of Object.entries(sitesRaw)) {
-    if (name !== "x" && name !== "linkedin") throw new Error(`config: unknown site sites.${name} (v0 knows x and linkedin)`);
+    if (name !== "x" && name !== "linkedin" && name !== "instagram" && name !== "facebook") {
+      throw new Error(`config: unknown site sites.${name} (known: x, linkedin, instagram, facebook)`);
+    }
     if (!isObj(sv)) throw new Error(`config: sites.${name} is an object`);
     unknownKeys(sv, SITE, `sites.${name}.`);
     const enabled = bool(sv["enabled"], true, `sites.${name}.enabled`);
     const account = sv["account"];
     if (enabled && (typeof account !== "string" || !account.trim())) {
-      throw new Error(`config: sites.${name}.account is required (the account the browser must be signed in as)`);
+      throw new Error(`config: sites.${name}.account is required (${META_VENUES.includes(name) ? "the numeric account id" : "the account the browser must be signed in as"})`);
+    }
+    if (META_VENUES.includes(name) && typeof account === "string" && account.trim() && !/^\d{1,32}$/u.test(account.trim())) {
+      throw new Error(`config: sites.${name}.account is the numeric ${name === "instagram" ? "Instagram user" : "Page"} id`);
     }
     const sc: SiteConfig = {
       enabled,
@@ -138,7 +179,41 @@ export function parseConfig(raw: unknown): Config {
     sites[name] = sc;
   }
 
+  let meta: MetaConfig | undefined;
+  const wantsMeta = META_VENUES.some((v) => sites[v] !== undefined);
+  if (raw["meta"] !== undefined || wantsMeta) {
+    const mr = raw["meta"];
+    if (!isObj(mr)) throw new Error("config: meta is required for instagram/facebook, and is an object");
+    unknownKeys(mr, META, "meta.");
+    const ver = mr["graph_version"];
+    if (typeof ver !== "string" || !/^v\d{1,3}\.\d{1,3}$/u.test(ver)) throw new Error('config: meta.graph_version is required and pinned, like "v24.0"');
+    const graphUrl = mr["graph_url"] === undefined ? "https://graph.facebook.com" : mr["graph_url"];
+    if (typeof graphUrl !== "string") throw new Error("config: meta.graph_url is a string");
+    const mh = mr["media_host"];
+    if (!isObj(mh)) throw new Error("config: meta.media_host is required (where the media are PUT for the publisher to fetch)");
+    unknownKeys(mh, MEDIA_HOST, "meta.media_host.");
+    const tmpl = (k: "put_url" | "public_url") => {
+      const v = mh[k];
+      if (typeof v !== "string" || !v.includes("{sha256}")) throw new Error(`config: meta.media_host.${k} is a URL template holding {sha256}`);
+      checkUrl(v.replaceAll("{sha256}", "0").replaceAll("{ext}", "jpg"), allowHttp, `meta.media_host.${k}`);
+      return v;
+    };
+    const authHeader = mh["auth_header"] === undefined ? "Authorization" : mh["auth_header"];
+    if (typeof authHeader !== "string" || !/^[A-Za-z0-9-]{1,64}$/u.test(authHeader)) throw new Error("config: meta.media_host.auth_header is a header name");
+    const auth = secretRef(mh["auth_file"], mh["auth_env"], "meta.media_host.auth", false, str);
+    const token = secretRef(mr["token_file"], mr["token_env"], "meta.token", true, str);
+    const appToken = secretRef(mr["app_token_file"], mr["app_token_env"], "meta.app_token", false, str);
+    meta = {
+      graph_version: ver,
+      graph_url: checkUrl(graphUrl, allowHttp, "meta.graph_url").replace(/\/+$/u, ""),
+      token: token as SecretRef,
+      ...(appToken ? { app_token: appToken } : {}),
+      media_host: { put_url: tmpl("put_url"), public_url: tmpl("public_url"), auth_header: authHeader, ...(auth ? { auth } : {}) },
+    };
+  }
+
   return {
+    ...(meta ? { meta } : {}),
     server_url: checkBaseUrl(raw["server_url"], allowHttp),
     allow_insecure_http: allowHttp,
     token_file: str(raw["token_file"], d.token_file, "token_file"),
@@ -150,6 +225,33 @@ export function parseConfig(raw: unknown): Config {
     browser,
     sites,
   };
+}
+
+/** A secret named by `*_file` or `*_env`, exactly one (or neither, when optional). */
+function secretRef(file: unknown, env: unknown, k: string, required: boolean,
+  str: (v: unknown, d: string, k: string) => string): SecretRef | undefined {
+  if (file !== undefined && env !== undefined) throw new Error(`config: give ${k}_file or ${k}_env, not both`);
+  if (file !== undefined) return { file: str(file, "", `${k}_file`) };
+  if (env !== undefined) {
+    if (typeof env !== "string" || !/^[A-Z_][A-Z0-9_]{0,127}$/u.test(env)) throw new Error(`config: ${k}_env is an environment variable name`);
+    return { env };
+  }
+  if (required) throw new Error(`config: ${k}_file or ${k}_env is required (the value itself never goes in the config or on the command line)`);
+  return undefined;
+}
+
+/** https, or http for a loopback host (or with allow_insecure_http). */
+function checkUrl(raw: string, allowHttp: boolean, k: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`config: ${k} is not a URL`);
+  }
+  const loopback = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && (loopback || allowHttp))) throw new Error(`config: ${k} must be https://`);
+  if (u.username || u.password) throw new Error(`config: ${k} carries no user or password`);
+  return raw;
 }
 
 export function loadConfig(path: string): Config {

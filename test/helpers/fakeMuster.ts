@@ -9,7 +9,7 @@ import type { AwaitingCheck, Claim } from "../../src/muster/client.ts";
 export const TOKEN = "mpl_test_token";
 
 export interface Fault {
-  route: "claim" | "result" | "check" | "checks" | "media" | "self";
+  route: "claim" | "result" | "check" | "checks" | "media" | "self" | "renew";
   /** Answer with this status (and an error body) instead of handling. */
   status?: number;
   /** Handle the request (record it), then destroy the socket: the answer is lost. */
@@ -44,6 +44,7 @@ export class FakeMuster {
   faults: Fault[] = [];
   pair: { code: string; secret: string; requestId: string; polls: number; approveAfter: number; outcome: "approved" | "denied" | "expired"; token: string; body?: unknown } | null = null;
   requests: { method: string; path: string; auth: string | undefined }[] = [];
+  renewCalls: number[] = [];
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -113,7 +114,8 @@ export class FakeMuster {
     const route: Fault["route"] | null = path === "/plugin/v1/self" ? "self"
       : path === "/plugin/v1/drafts/claim" ? "claim"
         : path === "/plugin/v1/drafts/checks" ? "checks"
-          : /\/result$/u.test(path) ? "result" : /\/check$/u.test(path) ? "check" : /\/media$/u.test(path) ? "media" : null;
+          : /\/result$/u.test(path) ? "result" : /\/check$/u.test(path) ? "check" : /\/media$/u.test(path) ? "media"
+            : /\/renew$/u.test(path) ? "renew" : null;
     const f = route ? this.fault(route) : null;
     if (f?.dropBefore) {
       req.socket.destroy();
@@ -145,6 +147,13 @@ export class FakeMuster {
     if (req.method === "GET" && route === "checks") {
       if (!this.capabilities.includes("draft_checks")) return this.send(res, 403, { error: "needs draft_checks" });
       return answer(200, { drafts: this.awaiting.filter((a) => !this.verdicts.has(a.draft_id)) });
+    }
+    const rn = /^\/plugin\/v1\/drafts\/(\d+)\/renew$/u.exec(path);
+    if (req.method === "POST" && rn) {
+      const id = Number(rn[1]);
+      this.renewCalls.push(id);
+      if (!this.claimed.has(id) || this.results.has(id)) return answer(409, { error: "not claimed", draft_id: id, code: "not_claimed" });
+      return answer(200, { draft_id: id, lease_until: "2000-01-01T00:02:00Z", lease_max: "2000-01-01T00:10:00Z" });
     }
     const idm = /^\/plugin\/v1\/drafts\/(\d+)\/(result|check|media)$/u.exec(path);
     if (req.method === "POST" && idm) {

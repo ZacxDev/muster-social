@@ -6,15 +6,21 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { Journal, isUnresolved, resultFor, type DraftState } from "./journal.ts";
-import { resolveRef, sha256Hex, stage } from "./media.ts";
+import { imageSize, resolveRef, sha256Hex, stage } from "./media.ts";
 import { checkDraft, describe } from "./rules.ts";
 import { MusterError, type Claim } from "./muster/client.ts";
-import { ForbiddenTarget, type ActionGuard, type BrowserDriver, type LocalMedia, type PostOutcome, type SiteAdapter, type Venue } from "./sites/types.ts";
+import {
+  ForbiddenTarget, isApiAdapter,
+  type ActionGuard, type Adapter, type ApiAdapter, type ApiSubmitGate, type BrowserDriver, type LocalMedia, type PostOutcome, type SiteAdapter, type Venue,
+} from "./sites/types.ts";
 import { isVenue } from "./sites/types.ts";
+import { startOfUtcDay } from "./sites/meta.ts";
 import type { SiteConfig } from "./config.ts";
 
 export interface ResultSink {
   result(draftId: number, r: { ok: boolean; external_ref?: string; detail?: string }): Promise<{ draft_id: number; status: string }>;
+  /** Extend a claim's lease (muster's /renew). Optional: without it the lease is never extended. */
+  renew?(draftId: number): Promise<unknown>;
 }
 
 export interface DriverSession {
@@ -25,7 +31,7 @@ export interface DriverSession {
 export interface PosterDeps {
   client: ResultSink;
   journal: Journal;
-  adapters: Partial<Record<Venue, SiteAdapter>>;
+  adapters: Partial<Record<Venue, Adapter>>;
   sites: Partial<Record<Venue, SiteConfig>>;
   mediaRoot: string;
   stateDir: string;
@@ -38,6 +44,12 @@ export interface PosterDeps {
   /** muster's claim lease (2 minutes) and the margin the click must leave. */
   leaseMs?: number;
   leaseMarginMs?: number;
+  /** API venues: renew the lease at most this often while slow work runs, and
+   * never past muster's cap (10 minutes after the claim). */
+  renewEveryMs?: number;
+  maxLeaseMs?: number;
+  /** API venues: how often an unknown outcome is looked up again for adoption. */
+  adoptEveryMs?: number;
 }
 
 export type HandleOutcome =
@@ -74,12 +86,19 @@ export class Poster {
   private readonly maxPacingWaitMs: number;
   private readonly leaseMs: number;
   private readonly leaseMarginMs: number;
+  private readonly renewEveryMs: number;
+  private readonly maxLeaseMs: number;
+  private readonly adoptEveryMs: number;
+  private readonly lastAdoptTry = new Map<number, number>();
 
   constructor(deps: PosterDeps) {
     this.d = deps;
     this.maxPacingWaitMs = deps.maxPacingWaitMs ?? 30_000;
     this.leaseMs = deps.leaseMs ?? 120_000;
     this.leaseMarginMs = deps.leaseMarginMs ?? 30_000;
+    this.renewEveryMs = deps.renewEveryMs ?? 45_000;
+    this.maxLeaseMs = deps.maxLeaseMs ?? 600_000;
+    this.adoptEveryMs = deps.adoptEveryMs ?? 60_000;
   }
 
   /** Milliseconds until `venue` may post again (0 when it may now). */
@@ -165,6 +184,12 @@ export class Poster {
       }
       resolved.push(r.media);
     }
+    // The rules again, now with each image's pixel size (a venue's aspect rule needs it).
+    const vs2 = checkDraft(
+      { venue, target, body: c.body, media: resolved.map((m) => ({ ref: m.ref, contentType: m.contentType, size: m.size, ...(imageSize(m.bytes) ?? { width: 0, height: 0 }) })) },
+      adapter, { enabled: site.enabled, allowMentions: site.allow_mentions, ...(site.max_length ? { maxLength: site.max_length } : {}) },
+    );
+    if (vs2.length) return refuse("rules", describe(vs2));
 
     const open = J.unresolved(venue);
     if (open.length) {
@@ -176,6 +201,11 @@ export class Poster {
     const wait = this.pacingRemainingMs(venue);
     if (wait > this.maxPacingWaitMs) return refuse("paced", `${venue} posted less than ${site.min_gap_seconds}s ago`);
     if (wait > 0) await this.d.sleep(wait);
+
+    if (isApiAdapter(adapter)) {
+      return this.settle(id, venue, await this.postApi(id, c.body_sha256 as string, claimedAt, adapter, site, c.body, parsed, resolved), refuse);
+    }
+    const browserAdapter = adapter as SiteAdapter;
 
     const stageDir = join(this.d.stateDir, "staging", String(id));
     const media: LocalMedia[] = resolved.map((m) => ({ ref: m.ref, path: stage(stageDir, m), contentType: m.contentType, size: m.size, sha256: m.sha256 }));
@@ -199,15 +229,15 @@ export class Poster {
         // The driver resolves the element, checks it IS a submit control, runs
         // beforeAct (the journal record, fsynced), then clicks that element.
         await raw.click(selector, {
-          guard: { require: adapter.submitSelectors },
+          guard: { require: browserAdapter.submitSelectors },
           beforeAct: () => {
             J.append({ t: "open", draft_id: id, venue, at: this.d.now() }); // fsynced before the click
             armed = true;
           },
         });
       };
-      outcome = await adapter.post({
-        driver: guardDriver(raw, adapter), body: c.body, media, target: { kind: parsed.kind, ref: parsed.ref },
+      outcome = await browserAdapter.post({
+        driver: guardDriver(raw, browserAdapter), body: c.body, media, target: { kind: parsed.kind, ref: parsed.ref },
         account: site.account, submit: gate, allowMentions: site.allow_mentions, log: (m) => this.d.log(`draft ${id}: ${m}`),
       });
     } catch (e) {
@@ -217,6 +247,63 @@ export class Poster {
       rmSync(stageDir, { recursive: true, force: true });
     }
 
+    return this.settle(id, venue, { armed, outcome, thrown }, refuse);
+  }
+
+  /** One API venue's post: the gate here wraps the adapter's irreversible
+   * call instead of a click. The lease is renewed while the reversible work
+   * (uploads, containers) runs. */
+  private async postApi(id: number, bodySha256: string, claimedAt: number, adapter: ApiAdapter, site: SiteConfig, body: string,
+    parsed: { kind: "post" | "reply"; ref: string }, resolved: { ref: string; bytes: Uint8Array; contentType: string; size: number; sha256: string }[],
+  ): Promise<{ armed: boolean; outcome: PostOutcome | null; thrown: unknown }> {
+    const J = this.d.journal;
+    let armed = false;
+    let gateUsed = false;
+    let leaseUntil = claimedAt + this.leaseMs;
+    let lastRenew = claimedAt;
+    const keepAlive = async () => {
+      if (!this.d.client.renew || this.d.now() - lastRenew < this.renewEveryMs) return;
+      lastRenew = this.d.now();
+      try {
+        await this.d.client.renew(id);
+        leaseUntil = Math.min(this.d.now() + this.leaseMs, claimedAt + this.maxLeaseMs);
+      } catch (e) {
+        this.d.log(`draft ${id}: lease not renewed (${errText(e)}); it ends at its old time`);
+      }
+    };
+    const gate: ApiSubmitGate = async (call) => {
+      if (gateUsed) throw new Error("the API submit gate opens once per draft");
+      gateUsed = true;
+      // Never call so late that muster may already call the draft unconfirmed.
+      const left = leaseUntil - this.d.now();
+      if (left < this.leaseMarginMs) {
+        throw new LeaseTooShort(`the claim's lease has ${Math.round(left / 1000)}s left; under ${this.leaseMarginMs / 1000}s for the call and read-back`);
+      }
+      J.append({ t: "open", draft_id: id, venue: adapter.venue, at: this.d.now() }); // fsynced before the call
+      armed = true;
+      try {
+        return { ok: true, value: await call() };
+      } catch (error) {
+        return { ok: false, error };
+      }
+    };
+    let outcome: PostOutcome | null = null;
+    let thrown: unknown = null;
+    try {
+      outcome = await adapter.post({
+        body, bodySha256, media: resolved.map((m) => ({ ref: m.ref, bytes: m.bytes, contentType: m.contentType, size: m.size, sha256: m.sha256 })),
+        target: parsed, account: site.account, submit: gate, keepAlive, log: (m) => this.d.log(`draft ${id}: ${m}`),
+      });
+    } catch (e) {
+      thrown = e;
+    }
+    return { armed, outcome, thrown };
+  }
+
+  private async settle(id: number, venue: string, r: { armed: boolean; outcome: PostOutcome | null; thrown: unknown },
+    refuse: (code: string, detail: string) => Promise<HandleOutcome>): Promise<HandleOutcome> {
+    const J = this.d.journal;
+    const { armed, outcome, thrown } = r;
     if (armed) {
       // After the click there are only two outcomes; anything else is unknown.
       const state = outcome?.phase === "clicked" ? outcome.state : "unknown";
@@ -265,7 +352,34 @@ export class Poster {
         this.d.journal.append({ t: "refused", draft_id: s.draftId, code: "restart", detail: "the plugin stopped before posting it; nothing was clicked", at: this.d.now() });
       }
     }
+    await this.adoptUnknown();
     for (const s of this.d.journal.all()) await this.report(s);
+  }
+
+  /** An API venue's unresolved attempt (a crash after the call, or a call
+   * whose answer was lost): look for the post. Exactly one post of the
+   * account, since the start of the attempt's day, whose text hashes to the
+   * approved body is adopted as this draft's (posted, reported). None, or more
+   * than one, leaves it unknown: still paused, never reported as failed. */
+  private async adoptUnknown(): Promise<void> {
+    for (const s of this.d.journal.unresolved()) {
+      const venue = s.venue;
+      const adapter = isVenue(venue) ? this.d.adapters[venue] : undefined;
+      const site = isVenue(venue) ? this.d.sites[venue] : undefined;
+      const sha = s.claimed?.body_sha256;
+      if (!isApiAdapter(adapter) || !site || !sha || !s.open) continue;
+      const last = this.lastAdoptTry.get(s.draftId);
+      if (last !== undefined && this.d.now() - last < this.adoptEveryMs) continue;
+      this.lastAdoptTry.set(s.draftId, this.d.now());
+      const since = startOfUtcDay(s.open.at);
+      const f = await adapter.findPost(site.account, sha, since);
+      if (f.state === "found") {
+        this.d.journal.append({ t: "outcome", draft_id: s.draftId, state: "posted", ref: f.ref, adopted: true, detail: `adopted after an unknown outcome: ${f.detail}`, at: this.d.now() });
+        this.d.log(`draft ${s.draftId}: adopted ${f.ref} on ${venue}`);
+      } else {
+        this.d.log(`draft ${s.draftId}: still unknown on ${venue}: ${f.detail}`);
+      }
+    }
   }
 
   /** The owner settles an open/unknown attempt. */
