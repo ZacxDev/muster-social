@@ -1,0 +1,13 @@
+node_modules
+dist
+coverage
+test
+scripts
+contrib
+.git
+.github
+*.log
+.env
+token
+journal.jsonl
+config.json

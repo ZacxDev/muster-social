@@ -36,3 +36,14 @@ jobs:
       - run: npm ci
       - name: mutation check of the safety guards
         run: node scripts/mutation-check.mjs
+
+  image:
+    # builds the image (never pushed) and runs it once, so the Dockerfile cannot rot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t muster-social:ci .
+      - name: the image starts
+        run: |
+          docker run --rm muster-social:ci help
+          docker run --rm --entrypoint /bin/sh muster-social:ci -c 'test "$(id -u):$(id -g)" = "1000:1000" && command -v muster-social'

@@ -1,0 +1,22 @@
+{
+  "server_url": "https://muster.example.com",
+  "token_file": "/state/token",
+  "state_dir": "/state",
+  "media_root": "/state/media",
+  "claim_wait_seconds": 25,
+  "check_interval_seconds": 30,
+  "sites": {
+    "instagram": { "enabled": true, "account": "17840000000000000", "min_gap_seconds": 3600, "allow_mentions": false },
+    "facebook": { "enabled": true, "account": "100000000000000", "min_gap_seconds": 3600, "allow_mentions": false }
+  },
+  "meta": {
+    "graph_version": "v24.0",
+    "token_env": "META_GRAPH_TOKEN",
+    "media_host": {
+      "put_url": "https://media.example.com/admin/social/{sha256}.{ext}",
+      "public_url": "https://media.example.com/social/{sha256}.{ext}",
+      "auth_header": "Authorization",
+      "auth_env": "MEDIA_HOST_AUTH"
+    }
+  }
+}
