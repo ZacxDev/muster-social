@@ -45,6 +45,14 @@ export class FakeMuster {
   pair: { code: string; secret: string; requestId: string; polls: number; approveAfter: number; outcome: "approved" | "denied" | "expired"; token: string; body?: unknown } | null = null;
   requests: { method: string; path: string; auth: string | undefined }[] = [];
   renewCalls: number[] = [];
+  /** Content entries' media this plugin may read, "<entry>/<n>" -> the bytes, their
+   * type, and the SHA-256 muster names (default: the bytes' own). */
+  contentMedia = new Map<string, { bytes: Uint8Array; contentType: string; sha256?: string }>();
+  /** Turn GET /plugin/v1/content-entries/... off (an older muster): 404 with no JSON. */
+  contentMediaRoute = true;
+  contentMediaCalls: string[] = [];
+  /** Answer every content-media read with this status (and an error body). */
+  contentMediaStatus: number | null = null;
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -110,6 +118,24 @@ export class FakeMuster {
     }
 
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return this.send(res, 401, { error: "not a live plugin token" });
+
+    const cm = /^\/plugin\/v1\/content-entries\/(\d+)\/media\/(\d+)$/u.exec(path);
+    if (req.method === "GET" && cm) {
+      this.contentMediaCalls.push(`${cm[1]}/${cm[2]}`);
+      if (!this.contentMediaRoute) {
+        res.statusCode = 404;
+        res.end("404 page not found\n");
+        return;
+      }
+      if (this.contentMediaStatus) return this.send(res, this.contentMediaStatus, { error: "injected" });
+      const e = this.contentMedia.get(`${cm[1]}/${cm[2]}`);
+      if (!e) return this.send(res, 404, { error: "no such content entry medium of this plugin's" });
+      res.statusCode = 200;
+      res.setHeader("Content-Type", e.contentType);
+      res.setHeader("X-Content-SHA256", e.sha256 ?? createHash("sha256").update(e.bytes).digest("hex"));
+      res.end(Buffer.from(e.bytes));
+      return;
+    }
 
     const route: Fault["route"] | null = path === "/plugin/v1/self" ? "self"
       : path === "/plugin/v1/drafts/claim" ? "claim"

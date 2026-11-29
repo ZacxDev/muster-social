@@ -196,6 +196,99 @@ refused the token (revoked, or missing a capability). Neither unit restarts on
 it: systemd through `RestartPreventExitStatus=3`, launchd through the wrapper
 above.
 
+## Run it in a container
+
+For Instagram and Facebook only: those venues use the Graph API and need no
+browser, so they run on a server. The image carries **no browser**; X and
+LinkedIn drive a signed-in browser profile and run on your own machine
+(above).
+
+**The image** is `ghcr.io/zacxdev/muster-social:<version>`, published by
+`.github/workflows/image.yml` when a `v<version>` tag is pushed (the tag must
+equal `package.json`'s version; there is no `latest`). Pin it by version, or
+by digest. It runs as uid/gid 1000, has `muster-social` on `PATH` as its
+entrypoint, and keeps `/bin/sh`. `docker run IMAGE run --config <path>` is the
+daemon; every other command (`pair`, `status`, `resolve`, `check-once`) runs
+the same way, e.g. with `kubectl exec`.
+
+**The config** is mounted read-only (a ConfigMap) and passed with `--config`.
+[`contrib/config.meta.example.json`](contrib/config.meta.example.json) is a
+complete one in this layout:
+
+| path | what | |
+|---|---|---|
+| `/etc/muster-social/config.json` | the config | read-only |
+| `/state` (`state_dir`) | the attempt journal and the lock | **a persistent volume**: the journal is the at-most-once record, so a pod that loses it can post twice |
+| `/state/token` (`token_file`) | the plugin's muster token | written by `pair`, mode 0600 |
+| `/state/media` (`media_root`) | where `<angle>/<id>` refs resolve | only for media muster does not hold: a content entry's media are read from muster (below) |
+
+Run **one replica**, with the `Recreate` strategy: two daemons on one journal
+would both post (the lock also refuses a second one on the same volume).
+
+**Secrets come from environment variables**, never the config:
+
+- `meta.token_env` (e.g. `META_GRAPH_TOKEN`): the Page access token.
+- `meta.media_host.auth_env` (e.g. `MEDIA_HOST_AUTH`): the **whole value** of
+  the `auth_header` header, e.g. `Bearer <key>` for `Authorization`. When the
+  media host's key is stored on its own (one secret that the media host also
+  reads), build the header from it with a Kubernetes dependent variable, so
+  the key is stored once:
+
+  ```yaml
+  env:
+    - name: MEDIA_HOST_KEY
+      valueFrom: { secretKeyRef: { name: media-host-key, key: token } }
+    - name: MEDIA_HOST_AUTH
+      value: "Bearer $(MEDIA_HOST_KEY)"   # must come after MEDIA_HOST_KEY
+  ```
+
+**Pair inside the pod**, so the plugin token is written straight to the state
+volume and nobody handles it. Until it exists `run` exits (no token), so let
+the container wait for it:
+
+```yaml
+command: ["/bin/sh", "-c"]
+args:
+  - until [ -s /state/token ]; do echo "waiting for pairing (/state/token)"; sleep 30; done;
+    exec muster-social run --config /etc/muster-social/config.json
+```
+
+```sh
+kubectl exec deploy/muster-social -- muster-social pair --config /etc/muster-social/config.json \
+  --owner you@example.com --name social --label "Social posts" --deliver-to officer:social:main
+```
+
+Approve the request by its code (above). Without `--deliver-to`, bind it
+afterwards with `muster plugins deliver-to <plugin-id> officer:<type>:<area>`.
+
+🔴 **The token file must stay 0600**: `run` refuses a token file with any
+group or other bit. Kubernetes' `fsGroup` re-chmods a volume's files
+group-readable on mount unless `fsGroupChangePolicy: OnRootMismatch` is set
+(it then changes only a volume whose root does not match yet). Set that, or
+no `fsGroup` at all.
+
+Exit code 3 means muster refused the token (revoked, or a capability
+missing): restarting cannot fix it, so look at the log before the pod's
+restart backoff hides it.
+
+**A content entry's media come from muster.** A draft filed for an entry of
+an [approved content
+set](https://github.com/ZacxDev/muster/blob/main/docs/plugins.md#approved-content-sets)
+names the entry (`content_entry: {"id", "key"}` in the check and claim
+listings), and its refs are the entry's, `<entry key>/1` … `<entry key>/<n>` in order. The plugin
+reads each medium with its own token from `GET
+/plugin/v1/content-entries/{id}/media/{n}`, and uses the bytes only if they
+hash to the SHA-256 muster names for them (`X-Content-SHA256`) and are the
+type it names; at the claim they must also be the approved bytes. A mismatch,
+refs that are not the entry's own in order, a 404 (no such medium, or a muster
+without the route) or a 409 refuses the draft; a 5xx or a network error only
+defers the check (at the claim the draft is reported not sent, journaled
+as `media_unavailable`). Nothing of an entry is read from `media_root`; any other
+draft's refs (a one-off post) still are.
+
+**Egress** it needs: muster's URL, `graph.facebook.com:443` (or your
+`meta.graph_url`), and the media host's `put_url` and `public_url`.
+
 ## The browser
 
 The plugin launches your installed browser (`browser.channel`: `chrome`,
@@ -249,7 +342,8 @@ muster-social resolve <draft> --posted <url> | --not-posted [--note <text>]
 
 ## Configuration
 
-`~/.config/muster-social/config.json` (see `contrib/config.example.json`).
+`~/.config/muster-social/config.json` (see `contrib/config.example.json`;
+for the Graph API venues in a container, `contrib/config.meta.example.json`).
 Unknown keys are an error, so a typo cannot silently turn a guard off.
 
 | key | default | |
