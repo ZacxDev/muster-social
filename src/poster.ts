@@ -6,7 +6,8 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { Journal, isUnresolved, resultFor, type DraftState } from "./journal.ts";
-import { imageSize, resolveRef, sha256Hex, stage } from "./media.ts";
+import { imageSize, sha256Hex, stage } from "./media.ts";
+import { resolveDraftMedia, type ContentMediaSource } from "./entryMedia.ts";
 import { checkDraft, describe } from "./rules.ts";
 import { MusterError, type Claim } from "./muster/client.ts";
 import {
@@ -34,6 +35,8 @@ export interface PosterDeps {
   adapters: Partial<Record<Venue, Adapter>>;
   sites: Partial<Record<Venue, SiteConfig>>;
   mediaRoot: string;
+  /** Where a content entry's media are read (muster); absent = refused. */
+  contentMedia?: ContentMediaSource;
   stateDir: string;
   openDriver: (venue: Venue) => Promise<DriverSession>;
   now: () => number;
@@ -174,15 +177,17 @@ export class Poster {
     const parsed = adapter.parseTarget(target);
     if (!parsed.ok) return refuse("rules", parsed.detail);
 
-    // Re-hash our own files: anything other than the approved bytes posts nothing.
-    const resolved = [];
-    for (const m of claimMedia) {
-      const r = resolveRef(this.d.mediaRoot, m.ref);
-      if (!r.ok) return refuse("media_missing", r.detail);
-      if (r.media.sha256 !== m.sha256 || r.media.contentType !== m.content_type) {
+    // Re-hash the media (a content entry's read from muster, any other our
+    // own files): anything other than the approved bytes posts nothing.
+    const got = await resolveDraftMedia({ refs: claimMedia.map((m) => m.ref), mediaRoot: this.d.mediaRoot, contentEntry: c.content_entry, source: this.d.contentMedia });
+    if (!got.ok) return refuse("media_missing", got.detail);
+    const resolved = got.media;
+    for (let i = 0; i < claimMedia.length; i++) {
+      const m = claimMedia[i] as NonNullable<Claim["media"]>[number];
+      const r = resolved[i] as (typeof resolved)[number];
+      if (r.sha256 !== m.sha256 || r.contentType !== m.content_type) {
         return refuse("media_changed", "media changed since approval");
       }
-      resolved.push(r.media);
     }
     // The rules again, now with each image's pixel size (a venue's aspect rule needs it).
     const vs2 = checkDraft(

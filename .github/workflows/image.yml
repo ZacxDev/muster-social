@@ -47,7 +47,10 @@ jobs:
           REF: ${{ github.ref_name }}
         run: |
           version="${REF#v}"
-          docker buildx build --platform linux/amd64,linux/arm64 \
+          # linux/amd64 only: nothing runs this image on arm64 yet, and an
+          # arm64 build nobody pulls is an untested artifact. Add
+          # linux/arm64 here when an arm64 consumer exists.
+          docker buildx build --platform linux/amd64 \
             --label org.opencontainers.image.source=https://github.com/ZacxDev/muster-social \
             -t "ghcr.io/zacxdev/muster-social:${version}" \
             --push .

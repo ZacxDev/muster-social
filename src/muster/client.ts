@@ -19,6 +19,9 @@ export interface Claim {
   approved_at: string;
   venue?: string;
   target?: OutboundTarget;
+  /** The content entry the draft was filed for (an approved content set's
+   * post); absent for every other draft. Its media are read from muster. */
+  content_entry?: number;
   media?: ClaimMedia[];
 }
 
@@ -38,6 +41,8 @@ export interface AwaitingCheck {
   created_at: string;
   venue?: string;
   target?: OutboundTarget;
+  /** As Claim.content_entry. */
+  content_entry?: number;
   media?: CheckMedia[];
 }
 
@@ -70,6 +75,9 @@ export class MusterError extends Error {
 }
 
 export type FetchFn = typeof fetch;
+
+/** The largest content-entry medium read (muster's video cap, 16 MiB). */
+export const MAX_CONTENT_MEDIUM_BYTES = 16 << 20;
 
 export interface ClientOptions {
   baseUrl: string;
@@ -245,6 +253,45 @@ export class MusterClient {
       const r = await this.raw("POST", path, { json: body });
       if (r.status !== 200) throw this.fail("POST", path, r);
       return r.json as { draft_id: number; status: string; check: string };
+    });
+  }
+
+  /** Medium n (1-based) of a content entry of this plugin's sets: the bytes,
+   * their type and the SHA-256 muster names for them (X-Content-SHA256). The
+   * caller checks the bytes against that hash before using them. */
+  async contentMedia(entryId: number, n: number): Promise<{ bytes: Uint8Array; contentType: string; sha256: string }> {
+    const path = `/plugin/v1/content-entries/${entryId}/media/${n}`;
+    return this.idempotent(async () => {
+      let res: Response;
+      try {
+        res = await this.fetchFn(this.base + path, {
+          method: "GET", headers: { Authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(this.timeoutMs),
+        });
+      } catch (e) {
+        throw new MusterError("network", 0, `GET ${path}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (res.status !== 200) {
+        const text = await res.text().catch(() => "");
+        let json: unknown = text;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          // not JSON: the text is the error
+        }
+        throw this.fail("GET", path, { status: res.status, json, headers: res.headers });
+      }
+      const declared = Number(res.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > MAX_CONTENT_MEDIUM_BYTES) {
+        throw new MusterError("too_large", 200, `GET ${path}: the medium is ${declared} bytes, over ${MAX_CONTENT_MEDIUM_BYTES}`);
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await res.arrayBuffer());
+      } catch (e) {
+        throw new MusterError("network", 0, `GET ${path}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (bytes.length > MAX_CONTENT_MEDIUM_BYTES) throw new MusterError("too_large", 200, `GET ${path}: the medium is over ${MAX_CONTENT_MEDIUM_BYTES} bytes`);
+      return { bytes, contentType: res.headers.get("content-type") ?? "", sha256: res.headers.get("x-content-sha256") ?? "" };
     });
   }
 

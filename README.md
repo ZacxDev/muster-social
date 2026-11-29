@@ -220,7 +220,7 @@ complete one in this layout:
 | `/etc/muster-social/config.json` | the config | read-only |
 | `/state` (`state_dir`) | the attempt journal and the lock | **a persistent volume**: the journal is the at-most-once record, so a pod that loses it can post twice |
 | `/state/token` (`token_file`) | the plugin's muster token | written by `pair`, mode 0600 |
-| `/state/media` (`media_root`) | where `<angle>/<id>` refs resolve | |
+| `/state/media` (`media_root`) | where `<angle>/<id>` refs resolve | only for media muster does not hold: a content entry's media are read from muster (below) |
 
 Run **one replica**, with the `Recreate` strategy: two daemons on one journal
 would both post (the lock also refuses a second one on the same volume).
@@ -270,6 +270,20 @@ no `fsGroup` at all.
 Exit code 3 means muster refused the token (revoked, or a capability
 missing): restarting cannot fix it, so look at the log before the pod's
 restart backoff hides it.
+
+**A content entry's media come from muster.** A draft filed for an entry of
+an [approved content
+set](https://github.com/ZacxDev/muster/blob/main/docs/plugins.md#approved-content-sets)
+names the entry (`content_entry` in the check and claim listings), and its
+refs are the entry's, `<entry key>/1` … `<entry key>/<n>` in order. The plugin
+reads each medium with its own token from `GET
+/plugin/v1/content-entries/{id}/media/{n}`, and uses the bytes only if they
+hash to the SHA-256 muster names for them (`X-Content-SHA256`) and are the
+type it names; at the claim they must also be the approved bytes. A mismatch,
+refs that are not the entry's own in order, a 404 (no such medium, or a muster
+without the route) or a 409 refuses the draft; a 5xx or a network error only
+defers the check. Nothing of an entry is read from `media_root`; any other
+draft's refs (a one-off post) still are.
 
 **Egress** it needs: muster's URL, `graph.facebook.com:443` (or your
 `meta.graph_url`), and the media host's `put_url` and `public_url`.

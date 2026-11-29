@@ -23,7 +23,7 @@ const ROOT = new URL("..", import.meta.url).pathname;
 const MUTANTS = [
   ["M00-control-noop", "src/poster.ts", "export class LeaseTooShort extends Error {}", "export class LeaseTooShort extends Error {} // mutation control: no-op", "test/poster.test.ts", null],
   ["M01-body-hash", "src/poster.ts", "if (!c.body_sha256 || sha256Hex(c.body) !== c.body_sha256) {", "if (!c.body_sha256) {", "test/poster.test.ts", "the body must hash to the approved body_sha256"],
-  ["M02-media-rehash", "src/poster.ts", "if (r.media.sha256 !== m.sha256 || r.media.contentType !== m.content_type) {", "if (r.media.contentType !== m.content_type) {", "test/poster.test.ts", "media are re-hashed"],
+  ["M02-media-rehash", "src/poster.ts", "if (r.sha256 !== m.sha256 || r.contentType !== m.content_type) {", "if (r.contentType !== m.content_type) {", "test/poster.test.ts", "media are re-hashed"],
   ["M03-venue-paused", "src/poster.ts", "if (open.length) {", "if (false) {", "test/poster.test.ts", "unknown after the click: NOT reported"],
   ["M04-never-rearm", "src/poster.ts", "if (prior && (prior.open || prior.refused || prior.resolved)) {", "if (prior && (prior.refused || prior.resolved)) {", "test/poster.test.ts", "crash between the journal's open record and the click"],
   ["M05-journal-before-click", "src/poster.ts", "beforeAct: () => {", "afterAct: () => {", "test/poster.test.ts", "crash between the journal's open record and the click"],
@@ -84,6 +84,11 @@ const MUTANTS = [
   ["M52-li-readback-since", "src/sites/linkedin.ts", "&& (since === null || (idTimeMs(u.activity, 0n) ?? 0) >= since)) ?? null;", "&& true) ?? null;", "test/linkedin.test.ts", "an older identical own post is not this one"],
   ["M53-li-comment-post-id", "src/sites/linkedin.ts", "cs.find((c) => c.post === post && c.author === me", "cs.find((c) => true && c.author === me", "test/linkedin.test.ts", "an identical own comment on ANOTHER post"],
   ["M54-lease-deadline", "src/poster.ts", "if (age > this.leaseMs - this.leaseMarginMs) {", "if (false) {", "test/poster.test.ts", "lease:"],
+  // --- a content entry's media, read from muster ---
+  ["ME01-entry-media-hash", "src/entryMedia.ts", "if (sha !== want) {", "if (false) {", "test/entryMedia.test.ts", "bytes that do not hash to muster's SHA-256"],
+  ["ME02-entry-media-type", "src/entryMedia.ts", "if (!sniffed || !KNOWN_TYPES.has(sniffed) || sniffed !== declared) {", "if (false) {", "test/entryMedia.test.ts", "not the type muster names"],
+  ["ME03-entry-refs-own", "src/entryMedia.ts", "if (!mm || Number(mm[2]) !== i + 1 || (i > 0 && mm[1] !== key)) {", "if (!mm) {", "test/entryMedia.test.ts", "refs that are not the entry's own"],
+  ["ME04-entry-not-from-media-root", "src/entryMedia.ts", "if (o.contentEntry === undefined || o.contentEntry === null) {", "if (true) {", "test/entryMedia.test.ts", "media_root is not read"],
   // --- the Graph API adapter (instagram, facebook): double posting and adoption ---
   ["MM01-dup-check-found", "src/sites/meta.ts", "if (dup.state === \"found\") return refused(\"duplicate_present\"", "if (false) return refused(\"duplicate_present\"", "test/meta.test.ts", "no double post when retried"],
   ["MM02-dup-check-fails-closed", "src/sites/meta.ts", "if (dup.state === \"unsure\") return refused(\"page_not_loaded\"", "if (false) return refused(\"page_not_loaded\"", "test/meta.test.ts", "a duplicate check that cannot read the whole day"],

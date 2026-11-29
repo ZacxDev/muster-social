@@ -63,11 +63,11 @@ async function build(cfg: Config) {
   const openDriver = await openDriverFor(cfg);
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   const poster = new Poster({
-    client, journal, adapters, sites: cfg.sites, mediaRoot: cfg.media_root, stateDir: cfg.state_dir,
+    client, journal, adapters, sites: cfg.sites, mediaRoot: cfg.media_root, contentMedia: client, stateDir: cfg.state_dir,
     openDriver, now: Date.now, sleep, log,
   });
   const checker = new Checker({
-    client, adapters, sites: cfg.sites, mediaRoot: cfg.media_root, checkSession: cfg.check_session,
+    client, adapters, sites: cfg.sites, mediaRoot: cfg.media_root, contentMedia: client, checkSession: cfg.check_session,
     openDriver, now: Date.now, log,
   });
   return { client, journal, poster, checker, sleep };

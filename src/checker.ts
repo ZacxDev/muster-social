@@ -4,7 +4,8 @@
 // is signed out, or not reachable) is NOT a refusal: the verdict waits, and the
 // draft waits with it (an outbound draft's check never lapses).
 
-import { imageSize, resolveRef, type ResolvedMedia } from "./media.ts";
+import { imageSize, type ResolvedMedia } from "./media.ts";
+import { resolveDraftMedia, type ContentMediaSource } from "./entryMedia.ts";
 import { checkDraft, describe } from "./rules.ts";
 import type { AwaitingCheck } from "./muster/client.ts";
 import { MusterError } from "./muster/client.ts";
@@ -23,6 +24,8 @@ export interface CheckerDeps {
   adapters: Partial<Record<Venue, Adapter>>;
   sites: Partial<Record<Venue, SiteConfig>>;
   mediaRoot: string;
+  /** Where a content entry's media are read (muster); absent = refused. */
+  contentMedia?: ContentMediaSource;
   checkSession: boolean;
   openDriver: (venue: Venue) => Promise<DriverSession>;
   now: () => number;
@@ -76,13 +79,11 @@ export class Checker {
     const site = isVenue(venue) ? this.d.sites[venue] : undefined;
     const refs = a.media ?? [];
 
-    // Resolve every ref on this machine first: the rules need each medium's type and size.
-    const local: ResolvedMedia[] = [];
-    for (const m of refs) {
-      const r = resolveRef(this.d.mediaRoot, m.ref);
-      if (!r.ok) return { draftId: id, verdict: "refused", detail: r.detail };
-      local.push(r.media);
-    }
+    // Resolve every ref first (a content entry's from muster, any other on
+    // this machine): the rules need each medium's type and size.
+    const got = await resolveDraftMedia({ refs: refs.map((m) => m.ref), mediaRoot: this.d.mediaRoot, contentEntry: a.content_entry, source: this.d.contentMedia });
+    if (!got.ok) return { draftId: id, verdict: got.transient ? "deferred" : "refused", detail: got.detail };
+    const local: ResolvedMedia[] = got.media;
     const vs = checkDraft(
       { venue, target: a.target ?? { kind: "", ref: "" }, body: a.body, media: local.map((m) => ({ ref: m.ref, contentType: m.contentType, size: m.size, ...(imageSize(m.bytes) ?? { width: 0, height: 0 }) })) },
       adapter, site && { enabled: site.enabled, allowMentions: site.allow_mentions, ...(site.max_length ? { maxLength: site.max_length } : {}) },
