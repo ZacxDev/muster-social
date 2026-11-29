@@ -87,7 +87,10 @@ const MUTANTS = [
   // --- a content entry's media, read from muster ---
   ["ME01-entry-media-hash", "src/entryMedia.ts", "if (sha !== want) {", "if (false) {", "test/entryMedia.test.ts", "bytes that do not hash to muster's SHA-256"],
   ["ME02-entry-media-type", "src/entryMedia.ts", "if (!sniffed || !KNOWN_TYPES.has(sniffed) || sniffed !== declared) {", "if (false) {", "test/entryMedia.test.ts", "not the type muster names"],
-  ["ME03-entry-refs-own", "src/entryMedia.ts", "if (!mm || Number(mm[2]) !== i + 1 || (i > 0 && mm[1] !== key)) {", "if (!mm) {", "test/entryMedia.test.ts", "refs that are not the entry's own"],
+  ["ME03-entry-refs-own", "src/entryMedia.ts", "if (ref !== `${key}/${i + 1}`) {", "if (!ref.endsWith(`/${i + 1}`)) {", "test/entryMedia.test.ts", "refs under another key than the entry's"],
+  ["ME03b-entry-refs-order", "src/entryMedia.ts", "if (ref !== `${key}/${i + 1}`) {", "if (!ref.startsWith(`${key}/`)) {", "test/entryMedia.test.ts", "refs that are not the entry's own"],
+  ["ME05-entry-media-cap-streaming", "src/muster/client.ts", "if (total > MAX_CONTENT_MEDIUM_BYTES) {", "if (false) {", "test/entryMedia.test.ts", "refused while it streams"],
+  ["ME06-claim-unavailable-code", "src/poster.ts", "got.transient ? \"media_unavailable\" : \"media_missing\"", "\"media_missing\"", "test/entryMedia.test.ts", "under its own code"],
   ["ME04-entry-not-from-media-root", "src/entryMedia.ts", "if (o.contentEntry === undefined || o.contentEntry === null) {", "if (true) {", "test/entryMedia.test.ts", "media_root is not read"],
   // --- the Graph API adapter (instagram, facebook): double posting and adoption ---
   ["MM01-dup-check-found", "src/sites/meta.ts", "if (dup.state === \"found\") return refused(\"duplicate_present\"", "if (false) return refused(\"duplicate_present\"", "test/meta.test.ts", "no double post when retried"],

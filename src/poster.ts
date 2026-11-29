@@ -180,7 +180,7 @@ export class Poster {
     // Re-hash the media (a content entry's read from muster, any other our
     // own files): anything other than the approved bytes posts nothing.
     const got = await resolveDraftMedia({ refs: claimMedia.map((m) => m.ref), mediaRoot: this.d.mediaRoot, contentEntry: c.content_entry, source: this.d.contentMedia });
-    if (!got.ok) return refuse("media_missing", got.detail);
+    if (!got.ok) return refuse(got.transient ? "media_unavailable" : "media_missing", got.detail);
     const resolved = got.media;
     for (let i = 0; i < claimMedia.length; i++) {
       const m = claimMedia[i] as NonNullable<Claim["media"]>[number];

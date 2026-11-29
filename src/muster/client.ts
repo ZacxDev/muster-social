@@ -3,6 +3,12 @@
 
 import type { OutboundTarget } from "../sites/types.ts";
 
+/** A content entry as muster's check and claim listings name it. */
+export interface ContentEntryRef {
+  id: number;
+  key: string;
+}
+
 export interface ClaimMedia {
   ref: string;
   sha256: string;
@@ -20,8 +26,9 @@ export interface Claim {
   venue?: string;
   target?: OutboundTarget;
   /** The content entry the draft was filed for (an approved content set's
-   * post); absent for every other draft. Its media are read from muster. */
-  content_entry?: number;
+   * post): its id and key; absent for every other draft. Its media are read
+   * from muster. */
+  content_entry?: ContentEntryRef;
   media?: ClaimMedia[];
 }
 
@@ -42,7 +49,7 @@ export interface AwaitingCheck {
   venue?: string;
   target?: OutboundTarget;
   /** As Claim.content_entry. */
-  content_entry?: number;
+  content_entry?: ContentEntryRef;
   media?: CheckMedia[];
 }
 
@@ -284,13 +291,31 @@ export class MusterClient {
       if (Number.isFinite(declared) && declared > MAX_CONTENT_MEDIUM_BYTES) {
         throw new MusterError("too_large", 200, `GET ${path}: the medium is ${declared} bytes, over ${MAX_CONTENT_MEDIUM_BYTES}`);
       }
-      let bytes: Uint8Array;
+      // read at most the cap, whatever Content-Length said (or did not say)
+      const chunks: Uint8Array[] = [];
+      let total = 0;
       try {
-        bytes = new Uint8Array(await res.arrayBuffer());
+        const reader = res.body?.getReader();
+        while (reader) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > MAX_CONTENT_MEDIUM_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw new MusterError("too_large", 200, `GET ${path}: the medium is over ${MAX_CONTENT_MEDIUM_BYTES} bytes`);
+          }
+          chunks.push(value);
+        }
       } catch (e) {
+        if (e instanceof MusterError) throw e;
         throw new MusterError("network", 0, `GET ${path}: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (bytes.length > MAX_CONTENT_MEDIUM_BYTES) throw new MusterError("too_large", 200, `GET ${path}: the medium is over ${MAX_CONTENT_MEDIUM_BYTES} bytes`);
+      const bytes = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        bytes.set(c, off);
+        off += c.length;
+      }
       return { bytes, contentType: res.headers.get("content-type") ?? "", sha256: res.headers.get("x-content-sha256") ?? "" };
     });
   }

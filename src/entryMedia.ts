@@ -8,10 +8,11 @@
 // draft's refs still resolve under media_root (resolveRef).
 
 import { EXT_TYPES, resolveRef, sha256Hex, sniff, type ResolvedMedia } from "./media.ts";
-import { MusterError } from "./muster/client.ts";
+import { MusterError, type ContentEntryRef } from "./muster/client.ts";
 
-/** A content entry's media refs: "<entry key>/<n>", n = 1.. in carousel order. */
-export const ENTRY_REF_RE = /^([a-z0-9][a-z0-9._-]{0,63})\/([1-9][0-9]{0,2})$/u;
+/** A content entry's key (muster's entry-key rule); its media refs are
+ * "<entry key>/<n>", n = 1.. in carousel order. */
+export const ENTRY_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 
 export interface ContentMediaSource {
   /** Medium n (1-based) of content entry `entryId`, as muster serves it. */
@@ -31,7 +32,7 @@ const KNOWN_TYPES = new Set(Object.values(EXT_TYPES));
 export async function resolveDraftMedia(o: {
   refs: string[];
   mediaRoot: string;
-  contentEntry?: number | undefined;
+  contentEntry?: ContentEntryRef | undefined;
   source?: ContentMediaSource | undefined;
 }): Promise<DraftMediaResult> {
   if (o.contentEntry === undefined || o.contentEntry === null) {
@@ -43,19 +44,20 @@ export async function resolveDraftMedia(o: {
     }
     return { ok: true, media: out };
   }
-  const entry = o.contentEntry;
-  if (!Number.isSafeInteger(entry) || entry <= 0) return { ok: false, transient: false, detail: `content_entry ${JSON.stringify(entry)} is not an entry id` };
+  const ce = o.contentEntry as unknown;
+  const entry = typeof ce === "object" && ce !== null ? (ce as { id?: unknown }).id : undefined;
+  const key = typeof ce === "object" && ce !== null ? (ce as { key?: unknown }).key : undefined;
+  if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry <= 0 || typeof key !== "string" || !ENTRY_KEY_RE.test(key)) {
+    return { ok: false, transient: false, detail: `content_entry ${JSON.stringify(ce)} is not {"id": <entry id>, "key": "<entry key>"}` };
+  }
   if (!o.source) return { ok: false, transient: false, detail: `content entry ${entry}: this plugin has no way to read an entry's media from muster` };
 
-  // The refs must be the entry's own, in order: one key, numbered 1..N.
-  let key = "";
+  // The refs must be the entry's own, in order: <its key>/1 .. <its key>/N.
   for (let i = 0; i < o.refs.length; i++) {
     const ref = o.refs[i] as string;
-    const mm = ENTRY_REF_RE.exec(ref);
-    if (!mm || Number(mm[2]) !== i + 1 || (i > 0 && mm[1] !== key)) {
-      return { ok: false, transient: false, detail: `content entry ${entry}: media ref ${JSON.stringify(ref)} is not the entry's medium ${i + 1} (<entry key>/${i + 1})` };
+    if (ref !== `${key}/${i + 1}`) {
+      return { ok: false, transient: false, detail: `content entry ${entry}: media ref ${JSON.stringify(ref)} is not the entry's medium ${i + 1} (${key}/${i + 1})` };
     }
-    key = mm[1] as string;
   }
 
   const out: ResolvedMedia[] = [];
