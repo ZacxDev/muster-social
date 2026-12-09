@@ -130,6 +130,17 @@ const MUTANTS = [
   ["MM33-publish-limit-checked", "src/sites/meta.ts", "if (!lim.ok) return refused(\"publish_limit\", lim.detail);", "if (false) return refused(\"publish_limit\", lim.detail);", "test/meta.test.ts", "instagram publishing limit"],
   ["MM34-put-no-redirect", "src/sites/meta.ts", "redirect: \"error\", ", "", "test/meta.test.ts", "the media PUT never follows a redirect"],
   ["MM35-renew-during-readback", "src/sites/meta.ts", "    if (i > 0) await ctx.keepAlive();\n", "\n", "test/meta.test.ts", "the lease is renewed during a slow read-back"],
+  // --- Reels (one MP4: an Instagram REELS container, a Facebook Page Reel) ---
+  ["MR01-reel-video-alone", "src/sites/meta.ts", "if (!reel && ctx.media.some((x) => x.contentType.startsWith(\"video/\"))) {", "if (false) {", "test/meta.test.ts", "the adapter refuses a video among several media"],
+  ["MR02-fb-reel-upload-complete", "src/sites/meta.ts", "if (s.uploading === \"complete\") return id;", "return id;", "test/meta.test.ts", "an upload that never completes"],
+  ["MR03-fb-reel-video-error-rebuilds", "src/sites/meta.ts", "if (s.video === \"error\" || s.video === \"expired\" || s.uploading === \"error\") {", "if (false) {", "test/meta.test.ts", "a video in error on every try"],
+  ["MR04-fb-reel-published-before-posted", "src/sites/meta.ts", "if (s.publishing === \"published\" || s.publishing === \"complete\") {\n        const same", "if (true) {\n        const same", "test/meta.test.ts", "never read back as published is unknown"],
+  ["MR05-fb-video-adopt-published-only", "src/sites/meta.ts", "if (pub !== \"published\" && pub !== \"complete\") return { state: \"unsure\"", "if (false) return { state: \"unsure\"", "test/meta.test.ts", "never read back as published is unknown"],
+  ["MR06-fb-reel-unknown-not-posted", "src/sites/meta.ts", "return { phase: \"clicked\", state: \"unknown\", detail: `${why}; reel ${id}", "return { phase: \"clicked\", state: \"posted\", detail: `${why}; reel ${id}", "test/meta.test.ts", "an error after finish is unknown"],
+  ["MR07-rupload-oauth-header", "src/sites/meta.ts", "headers: { Authorization: `OAuth ${token}`, file_url: fileUrl }", "headers: { Authorization: `Bearer ${token}`, file_url: fileUrl }", "test/meta.test.ts", "facebook reel: video_reels start"],
+  ["MR08-reel-max-bytes", "src/sites/meta.ts", "export const MAX_REEL_BYTES = 100 * 1024 * 1024;", "export const MAX_REEL_BYTES = 100 * 1024 * 1024 + 1;", "test/meta.test.ts", "reel rules: MP4 up to MAX_REEL_BYTES"],
+  ["MR09-ig-reel-share-to-feed", "src/sites/meta.ts", "caption: ctx.body, share_to_feed: \"true\" };", "caption: ctx.body };", "test/meta.test.ts", "instagram reel: ONE REELS container"],
+  ["MR10-ai-label-only-when-configured", "src/sites/meta.ts", "if (d.cfg.label_ai_generated) params[\"is_ai_generated\"] = \"true\";", "params[\"is_ai_generated\"] = \"true\";", "test/meta.test.ts", "instagram reel: ONE REELS container"],
   ["M39-config-unknown-keys", "src/config.ts", "for (const k of Object.keys(obj)) if (!allowed.has(k)) throw", "for (const k of Object.keys(obj)) if (false) throw", "test/config.test.ts", "unknown keys are refused"],
 ];
 

@@ -83,8 +83,12 @@ export class MusterError extends Error {
 
 export type FetchFn = typeof fetch;
 
-/** The largest content-entry medium read (muster's video cap, 16 MiB). */
-export const MAX_CONTENT_MEDIUM_BYTES = 16 << 20;
+/** The largest content-entry medium read (muster's video cap, 100 MiB: a Reel). */
+export const MAX_CONTENT_MEDIUM_BYTES = 100 << 20;
+
+/** Default timeout of one medium's transfer to or from muster (a Reel is up to
+ * 100 MiB, so the 30 s request timeout is too short for it). */
+export const MEDIA_TIMEOUT_MS = 300_000;
 
 export interface ClientOptions {
   baseUrl: string;
@@ -93,8 +97,10 @@ export interface ClientOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Attempts for an idempotent call (result, check, media). */
   attempts?: number;
-  /** Per-request timeout for everything but the long-poll claim. */
+  /** Per-request timeout for everything but the long-poll claim and media. */
   timeoutMs?: number;
+  /** Timeout of one medium's download or upload (default MEDIA_TIMEOUT_MS). */
+  mediaTimeoutMs?: number;
 }
 
 export function kindForStatus(status: number): ErrorKind {
@@ -135,6 +141,7 @@ export class MusterClient {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly attempts: number;
   private readonly timeoutMs: number;
+  private readonly mediaTimeoutMs: number;
 
   constructor(o: ClientOptions) {
     this.base = o.baseUrl.replace(/\/+$/u, "");
@@ -143,6 +150,7 @@ export class MusterClient {
     this.sleep = o.sleep ?? defaultSleep;
     this.attempts = o.attempts ?? 6;
     this.timeoutMs = o.timeoutMs ?? 30_000;
+    this.mediaTimeoutMs = o.mediaTimeoutMs ?? MEDIA_TIMEOUT_MS;
   }
 
   private async raw(method: string, path: string, opts: { json?: unknown; body?: Uint8Array; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<{ status: number; json: unknown; headers: Headers }> {
@@ -272,7 +280,7 @@ export class MusterClient {
       let res: Response;
       try {
         res = await this.fetchFn(this.base + path, {
-          method: "GET", headers: { Authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(this.timeoutMs),
+          method: "GET", headers: { Authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(this.mediaTimeoutMs),
         });
       } catch (e) {
         throw new MusterError("network", 0, `GET ${path}: ${e instanceof Error ? e.message : String(e)}`);
@@ -323,7 +331,7 @@ export class MusterClient {
   async uploadMedia(draftId: number, ref: string, bytes: Uint8Array, contentType: string, sha256: string): Promise<{ status: number; sha256: string }> {
     const path = `/plugin/v1/drafts/${draftId}/media?ref=${encodeURIComponent(ref)}`;
     return this.idempotent(async () => {
-      const r = await this.raw("POST", path, { body: bytes, headers: { "Content-Type": contentType, "X-Content-SHA256": sha256 } });
+      const r = await this.raw("POST", path, { body: bytes, headers: { "Content-Type": contentType, "X-Content-SHA256": sha256 }, timeoutMs: this.mediaTimeoutMs });
       if (r.status !== 200 && r.status !== 201) throw this.fail("POST", path, r);
       return { status: r.status, sha256: String((r.json as { sha256?: string })?.sha256 ?? "") };
     });
