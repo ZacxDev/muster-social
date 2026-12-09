@@ -11,12 +11,13 @@ import { MusterClient, type Claim } from "../src/muster/client.ts";
 import { Poster } from "../src/poster.ts";
 import { Checker } from "../src/checker.ts";
 import { sha256Hex } from "../src/media.ts";
-import { makeMetaAdapter, MAX_CAROUSEL, type MetaTiming } from "../src/sites/meta.ts";
+import { makeMetaAdapter, MAX_CAROUSEL, MAX_REEL_BYTES, type MetaTiming } from "../src/sites/meta.ts";
+import { checkDraft } from "../src/rules.ts";
 import { parseConfig, type MetaConfig } from "../src/config.ts";
 import type { ApiAdapter, ApiPostContext, PostOutcome } from "../src/sites/types.ts";
 import { FakeMuster, TOKEN as MUSTER_TOKEN } from "./helpers/fakeMuster.ts";
 import { FakeGraph, IG, PAGE, TOKEN, APP_TOKEN, MEDIA_AUTH, VERSION, ALL_SCOPES } from "./helpers/fakeGraph.ts";
-import { jpegSized, putMedia, site, tmp } from "./helpers/env.ts";
+import { jpegSized, mp4Bytes, putMedia, site, tmp } from "./helpers/env.ts";
 
 const T0 = Date.UTC(2026, 0, 2, 17, 30); // 17:30 UTC
 const FAST_META: MetaTiming = Object.freeze({
@@ -47,10 +48,12 @@ afterEach(async () => {
   dir.done();
 });
 
-function metaCfg(o: { appToken?: boolean } = {}): MetaConfig {
+function metaCfg(o: { appToken?: boolean; aiLabel?: boolean } = {}): MetaConfig {
   return {
     graph_version: VERSION,
     graph_url: g.url,
+    rupload_url: g.url,
+    ...(o.aiLabel ? { label_ai_generated: true } : {}),
     token: { file: join(dir.dir, "secrets", "token") },
     ...(o.appToken ? { app_token: { file: join(dir.dir, "secrets", "app") } } : {}),
     media_host: {
@@ -72,9 +75,9 @@ interface World {
 
 const journalPath = () => join(dir.dir, "state", "journal.jsonl");
 
-function world(o: { journal?: Journal; timing?: Partial<MetaTiming>; noRenew?: boolean; instagram?: ApiAdapter; appToken?: boolean } = {}): World {
+function world(o: { journal?: Journal; timing?: Partial<MetaTiming>; noRenew?: boolean; instagram?: ApiAdapter; appToken?: boolean; aiLabel?: boolean } = {}): World {
   const timing = { ...FAST_META, ...o.timing };
-  const deps = { cfg: metaCfg({ appToken: !!o.appToken }), now: () => clock.t, sleep: async (ms: number) => { clock.t += ms; }, timing };
+  const deps = { cfg: metaCfg({ appToken: !!o.appToken, aiLabel: !!o.aiLabel }), now: () => clock.t, sleep: async (ms: number) => { clock.t += ms; }, timing };
   const adapters = {
     instagram: o.instagram ?? makeMetaAdapter("instagram", deps),
     facebook: makeMetaAdapter("facebook", deps),
@@ -599,4 +602,227 @@ test("the lease is renewed during a slow read-back", async () => {
   const out = await w.poster.handle(claim(57, "Slow read-back", "instagram", covers(1)));
   assert.equal(out.action, "unknown");
   assert.ok(m.renewCalls.filter((id) => id === 57).length >= 1);
+});
+
+// --- Reels: a post whose single medium is an MP4 ------------------------------
+
+/** One MP4 under media_root; returns the claim's media list. */
+function reelMedia(salt = 0, name = `r${salt}`) {
+  const b = mp4Bytes(salt);
+  putMedia(join(dir.dir, "media"), `mod/${name}`, "mp4", b);
+  return [{ ref: `mod/${name}`, sha256: sha256Hex(b), content_type: "video/mp4", size: b.length }];
+}
+
+const graphPaths = () => g.requests.filter((r) => r.path.startsWith(`/${VERSION}/`)).map((r) => `${r.method} ${r.path.slice(VERSION.length + 1)}`);
+
+test("instagram reel: ONE REELS container with the hosted MP4, the exact caption and share_to_feed, then media_publish after the journal's open record", async () => {
+  const w = world();
+  const body = "A calmer morning, in 20 seconds.\n\n#morning";
+  const out = await w.poster.handle(claim(60, body, "instagram", reelMedia(1)));
+  assert.equal(out.action, "posted");
+  assert.equal(g.containers.size, 1, "one container, no children");
+  const c = [...g.containers.values()][0];
+  assert.equal(c?.mediaType, "REELS");
+  const form = g.containerForms[0] ?? {};
+  assert.match(form["video_url"] ?? "", new RegExp(`^${g.url}/social/[0-9a-f]{64}\\.mp4$`, "u"));
+  assert.equal(form["caption"], body, "the caption exactly as approved");
+  assert.equal(form["share_to_feed"], "true");
+  assert.equal(form["image_url"], undefined);
+  assert.equal("is_ai_generated" in form, false, "no AI label unless configured");
+  assert.equal(g.posts[0]?.text, body);
+  assert.equal(g.posts[0]?.journalOpenAtPublish, true);
+  assert.deepEqual(m.results.get(60), { ok: true, external_ref: g.posts[0]?.permalink, detail: `instagram post ${g.posts[0]?.id} read back` });
+  assert.ok(g.requests.some((r) => r.method === "PUT" && r.path.endsWith(".mp4")), "the video went to the media host as .mp4");
+});
+
+test("instagram reel: a container in ERROR is rebuilt; ERROR on every build is refused before publishing, nothing armed", async () => {
+  g.containerScripts = [["IN_PROGRESS", "ERROR"]];
+  const w = world();
+  const out = await w.poster.handle(claim(61, "Reel rebuilt", "instagram", reelMedia(2)));
+  assert.equal(out.action, "posted");
+  assert.equal([...g.containers.values()].filter((c) => c.mediaType === "REELS").length, 2, "built twice");
+  assert.ok(w.logs.some((l) => /rebuilding the containers \(container \d+ is ERROR/u.test(l)));
+
+  g.containers.clear();
+  g.defaultScript = ["ERROR"];
+  const w2 = world();
+  const out2 = await w2.poster.handle(claim(62, "Reel never builds", "instagram", reelMedia(3)));
+  assert.deepEqual([out2.action, out2.action === "refused" && out2.code], ["refused", "container_error"]);
+  assert.match(out2.action === "refused" ? out2.detail : "", /no publishable container after 3 builds: container \d+ is ERROR/u);
+  assert.equal(g.containers.size, 3);
+  assert.equal(w2.journal.everOpened(62), false);
+  assert.equal(g.publishCount(), 1);
+});
+
+test("instagram reel: a container still IN_PROGRESS at the poll timeout is refused, never published", async () => {
+  g.defaultScript = ["IN_PROGRESS"];
+  const w = world({ timing: { rebuilds: 0 } });
+  const out = await w.poster.handle(claim(63, "Reel too slow", "instagram", reelMedia(4)));
+  assert.deepEqual([out.action, out.action === "refused" && out.code], ["refused", "container_error"]);
+  assert.match(out.action === "refused" ? out.detail : "", /still in progress after 10s/u);
+  assert.equal(w.journal.everOpened(63), false);
+  assert.equal(g.publishCount(), 0);
+  assert.equal(m.results.get(63)?.ok, false);
+});
+
+test("facebook reel: video_reels start, rupload of the hosted URL, upload complete, then finish after the journal's open record", async () => {
+  const w = world();
+  const body = "Our first Page reel.";
+  const out = await w.poster.handle(claim(64, body, "facebook", reelMedia(5)));
+  assert.equal(out.action, "posted");
+  const v = [...g.videos.values()][0];
+  assert.ok(v?.finished);
+  assert.equal(v?.description, body, "the description exactly as approved");
+  assert.equal(v?.aiGenerated, false);
+  assert.equal(g.posts[0]?.journalOpenAtPublish, true);
+  assert.equal(g.ruploads.length, 1);
+  assert.equal(g.ruploads[0]?.auth, `OAuth ${TOKEN}`);
+  assert.match(g.ruploads[0]?.fileUrl ?? "", new RegExp(`^${g.url}/social/[0-9a-f]{64}\\.mp4$`, "u"));
+  assert.equal(g.ruploads[0]?.path, `/video-upload/${VERSION}/${v?.id}`);
+  assert.deepEqual(m.results.get(64), { ok: true, external_ref: `https://www.facebook.com/reel/${v?.id}`, detail: `facebook reel ${v?.id} read back published` });
+  const paths = graphPaths();
+  assert.equal(paths.filter((p) => p.endsWith("/photos") || p.endsWith("/feed")).length, 0, "no photo, no feed post");
+  const start = paths.indexOf(`POST /${PAGE}/video_reels`);
+  const finish = paths.lastIndexOf(`POST /${PAGE}/video_reels`);
+  assert.ok(start >= 0 && finish > start, "start before finish");
+  assert.ok(paths.slice(start, finish).includes(`GET /${v?.id}`), "the upload status was polled before finish");
+});
+
+test("facebook reel: a failed rupload starts again; a video in error on every try is refused before finish, nothing armed", async () => {
+  g.ruploadFail = 1;
+  const w = world();
+  const out = await w.poster.handle(claim(65, "Reel retried", "facebook", reelMedia(6)));
+  assert.equal(out.action, "posted");
+  assert.equal(g.videos.size, 2, "a second start after the failed upload");
+  assert.ok(w.logs.some((l) => /starting the reel again \(rupload \d+: 500/u.test(l)));
+
+  g.videos.clear();
+  g.reelUploadScript = ["error"];
+  const w2 = world();
+  const out2 = await w2.poster.handle(claim(66, "Reel broken", "facebook", reelMedia(7)));
+  assert.deepEqual([out2.action, out2.action === "refused" && out2.code], ["refused", "container_error"]);
+  assert.match(out2.action === "refused" ? out2.detail : "", /no reel video ready to publish after 3 tries: video \d+ is error/u);
+  assert.equal(w2.journal.everOpened(66), false);
+  assert.equal([...g.videos.values()].filter((v) => v.finished).length, 0);
+});
+
+test("facebook reel: an upload that never completes is refused at the poll timeout", async () => {
+  g.reelUploadScript = ["uploading"];
+  const w = world({ timing: { rebuilds: 0 } });
+  const out = await w.poster.handle(claim(67, "Reel stuck", "facebook", reelMedia(8)));
+  assert.deepEqual([out.action, out.action === "refused" && out.code], ["refused", "container_error"]);
+  assert.match(out.action === "refused" ? out.detail : "", /still uploading after 10s/u);
+  assert.equal(w.journal.everOpened(67), false);
+});
+
+test("facebook reel: finish answered but never read back as published is unknown (not reported); the next run adopts it from the Page's videos", async () => {
+  g.reelPublishScript = ["processing"];
+  const w = world();
+  const out = await w.poster.handle(claim(68, "Reel still processing", "facebook", reelMedia(9)));
+  assert.equal(out.action, "unknown");
+  assert.match(out.action === "unknown" ? out.detail : "", /not read back as published: video \d+ is processing/u);
+  assert.equal(m.results.has(68), false, "an unknown outcome is never reported as failed");
+  assert.equal(w.poster.readyToClaim().ready, false);
+
+  // still processing: the listing shows the video, but not as published: never adopted
+  g.videoListedPublished = false;
+  const w1 = world({ journal: new Journal(journalPath()) });
+  await w1.poster.reconcile();
+  assert.equal(phaseOf(w1.journal.get(68) as never), "unknown");
+  assert.equal(m.results.has(68), false);
+  assert.ok(w1.logs.some((l) => /has this exact text but is not published/u.test(l)));
+
+  g.videoListedPublished = true;
+  const w2 = world({ journal: new Journal(journalPath()) });
+  await w2.poster.reconcile();
+  const id = [...g.videos.keys()][0];
+  assert.equal(phaseOf(w2.journal.get(68) as never), "posted");
+  assert.equal(m.results.get(68)?.external_ref, `https://www.facebook.com/reel/${id}`);
+  assert.equal(g.publishCount(), 1, "still one reel");
+});
+
+test("facebook reel: a lost finish answer is read back by the video id; an error after finish is unknown, never failed", async () => {
+  g.publishDropAnswer = 1;
+  const w = world();
+  const out = await w.poster.handle(claim(69, "Reel answer lost", "facebook", reelMedia(10)));
+  assert.equal(out.action, "posted");
+  assert.match(m.results.get(69)?.detail ?? "", /^facebook reel \d+ read back published$/u);
+
+  g.reelPublishScript = ["error"];
+  const out2 = await world().poster.handle(claim(70, "Reel errors after finish", "facebook", reelMedia(11)));
+  assert.equal(out2.action, "unknown");
+  assert.equal(m.results.has(70), false);
+});
+
+test("reels: the AI label is sent on both venues only when configured", async () => {
+  const w = world({ aiLabel: true });
+  assert.equal((await w.poster.handle(claim(71, "AI reel IG", "instagram", reelMedia(12)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(72, "AI reel FB", "facebook", reelMedia(13)))).action, "posted");
+  assert.equal(g.containerForms[0]?.["is_ai_generated"], "true");
+  assert.equal([...g.videos.values()][0]?.aiGenerated, true);
+  // a carousel is never labelled (Meta: not on carousel children; this plugin labels reels only)
+  assert.equal((await w.poster.handle(claim(73, "AI carousel", "instagram", covers(2)))).action, "posted");
+  assert.ok(g.containerForms.slice(1).every((f) => !("is_ai_generated" in f)));
+});
+
+test("reels: two videos, or a video with an image, are refused on both venues; a JPEG carousel still posts as before", async () => {
+  const w = world();
+  const two = [...reelMedia(14, "two-a"), ...reelMedia(15, "two-b")];
+  const mixed = [...reelMedia(16, "mix-v"), ...covers(1, 20)];
+  let id = 74;
+  for (const venue of ["instagram", "facebook"] as const) {
+    const a = await w.poster.handle(claim(id++, `two videos ${venue}`, venue, two));
+    assert.equal(a.action === "refused" && a.code, "rules", venue);
+    assert.match(a.action === "refused" ? a.detail : "", new RegExp(`2 videos; a ${venue} post takes at most 1`, "u"));
+    const b = await w.poster.handle(claim(id++, `video and image ${venue}`, venue, mixed));
+    assert.equal(b.action === "refused" && b.code, "rules", venue);
+    assert.match(b.action === "refused" ? b.detail : "", /rule media-mix/u);
+  }
+  assert.equal(g.hosted.size, 0, "nothing was uploaded");
+  assert.equal(g.videos.size + g.containers.size, 0);
+
+  const c = await w.poster.handle(claim(80, "Carousel unchanged", "instagram", covers(3, 21)));
+  const f = await w.poster.handle(claim(81, "FB photos unchanged", "facebook", covers(2, 22)));
+  assert.deepEqual([c.action, f.action], ["posted", "posted"]);
+  assert.ok(!g.containerForms.some((x) => x["media_type"] === "REELS"));
+  assert.equal(g.videos.size, 0);
+  assert.equal(g.ruploads.length, 0);
+});
+
+test("reels: the adapter refuses a video among several media even if the rules let it through", async () => {
+  const a = makeMetaAdapter("facebook", { cfg: metaCfg(), now: () => clock.t, sleep: async () => undefined, timing: FAST_META });
+  const vid = { ref: "mod/v", bytes: mp4Bytes(1), contentType: "video/mp4", size: 13, sha256: sha256Hex(mp4Bytes(1)) };
+  const img = { ref: "mod/i", bytes: jpegSized(1080, 1350), contentType: "image/jpeg", size: 1, sha256: "x" };
+  const out = await a.post({ body: "b", bodySha256: sha256Hex("b"), media: [vid, img], target: { kind: "post", ref: "" }, account: PAGE,
+    submit: async () => { throw new Error("never"); }, keepAlive: async () => undefined, log: () => undefined });
+  assert.deepEqual([out.phase, out.phase === "refused" && out.code], ["refused", "media_count"]);
+  assert.equal(g.requests.length, 0);
+});
+
+test("reel rules: MP4 up to MAX_REEL_BYTES (100 MiB) on both venues; one byte more is refused; other video types are refused", () => {
+  assert.equal(MAX_REEL_BYTES, 100 * 1024 * 1024);
+  const cfg = { enabled: true, allowMentions: false };
+  for (const venue of ["instagram", "facebook"] as const) {
+    const a = makeMetaAdapter(venue, { cfg: metaCfg(), now: () => clock.t, sleep: async () => undefined });
+    const d = (size: number, contentType = "video/mp4") => checkDraft({ venue, target: { kind: "post", ref: "" }, body: "reel", media: [{ ref: "mod/v", contentType, size }] }, a, cfg);
+    assert.deepEqual(d(MAX_REEL_BYTES), [], venue);
+    assert.deepEqual(d(MAX_REEL_BYTES + 1).map((v) => v.rule), ["media-size"], venue);
+    assert.deepEqual(d(1000, "video/quicktime").map((v) => v.rule), ["media-type"], venue);
+  }
+});
+
+test("config: meta.rupload_url and meta.label_ai_generated", () => {
+  const base = {
+    server_url: "https://muster.example.com",
+    sites: { facebook: { account: PAGE } },
+    meta: { graph_version: "v24.0", token_env: "META_TOKEN", media_host: { put_url: "https://media.example.com/admin/social/{sha256}.{ext}", public_url: "https://media.example.com/social/{sha256}.{ext}" } },
+  };
+  const c = parseConfig(base);
+  assert.equal(c.meta?.rupload_url, undefined, "default: Meta's rupload host");
+  assert.equal(c.meta?.label_ai_generated, undefined);
+  const c2 = parseConfig({ ...base, meta: { ...base.meta, rupload_url: "https://rupload.example.com/", label_ai_generated: true } });
+  assert.equal(c2.meta?.rupload_url, "https://rupload.example.com");
+  assert.equal(c2.meta?.label_ai_generated, true);
+  assert.throws(() => parseConfig({ ...base, meta: { ...base.meta, rupload_url: "http://rupload.example.com" } }), /must be https/u);
+  assert.throws(() => parseConfig({ ...base, meta: { ...base.meta, label_ai_generated: "yes" } }), /label_ai_generated/u);
 });

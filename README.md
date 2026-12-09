@@ -21,8 +21,8 @@ Sites in v0:
 |---|---|---|
 | X (x.com) | yes, text and up to 4 images or 1 video | yes, under any status |
 | LinkedIn | yes, on your own feed, text and up to 4 images or 1 video | yes, a comment on **your own** posts only |
-| Instagram (Graph API, no browser) | yes, 1 JPEG or a carousel of up to 10 | no |
-| Facebook Page (Graph API, no browser) | yes, text and up to 10 images | no |
+| Instagram (Graph API, no browser) | yes, 1 JPEG, a carousel of up to 10, or a Reel (1 MP4) | no |
+| Facebook Page (Graph API, no browser) | yes, text and up to 10 images, or a Page Reel (1 MP4) | no |
 
 New sites plug in through one of two adapter interfaces (`src/sites/types.ts`):
 a browser adapter (X, LinkedIn), or an API adapter that needs no browser
@@ -320,7 +320,7 @@ so do not point `user_data_dir` at your everyday profile.
 | length | 280 weighted characters (CJK counts 2, each URL 23; emoji are counted per code point, so the count can only run long). Override with `max_length` | post 3000, comment 1250 characters |
 | media types | png, jpeg, webp, mp4 | post: png, jpeg, mp4. Comment: png, jpeg |
 | media count | ≤ 4 images or 1 video, never both | post: ≤ 4 images or 1 video. Comment: 1 image |
-| media size | image ≤ 5 MiB (muster caps video at 16 MiB) | image ≤ 5 MiB |
+| media size | image ≤ 5 MiB (muster caps video at 100 MiB) | image ≤ 5 MiB |
 | empty body | allowed with media | refused |
 
 A refusal goes back to the officer with the rule in its detail. Two conditions
@@ -369,6 +369,8 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `meta.media_host.put_url`, `.public_url` | required | URL templates with `{sha256}` (and `{ext}`) |
 | `meta.media_host.auth_header` | `Authorization` | |
 | `meta.media_host.auth_file` or `.auth_env` | none | the header's value |
+| `meta.rupload_url` | `https://rupload.facebook.com` | where a Facebook Reel's video is uploaded from its hosted URL (the token is sent there) |
+| `meta.label_ai_generated` | false | mark every Reel as made with AI (Meta's `is_ai_generated`) |
 
 ## Instagram and Facebook (Graph API)
 
@@ -397,7 +399,7 @@ browser for them, so they also run where there is none (a server).
   first PUTs the approved bytes to `meta.media_host.put_url` (with the header
   `auth_header`, its value from `auth_file` or `auth_env`), then GETs them back
   from `public_url` and requires the approved SHA-256. Both are templates:
-  `{sha256}` and `{ext}` (`jpg` or `png`) are filled in, e.g.
+  `{sha256}` and `{ext}` (`jpg`, `png` or `mp4`) are filled in, e.g.
   `https://media.example.com/admin/social/{sha256}.{ext}` and
   `https://media.example.com/social/{sha256}.{ext}`. Serve the public URL
   without authentication; the names are content hashes.
@@ -444,12 +446,25 @@ verdict. On the claim, before anything is made:
    `FINISHED` (every 5 s, for up to 5 minutes). A set with an `ERROR` or `EXPIRED` container is rebuilt from
    scratch (twice at most), else refused (`container_error`).
    **Facebook**: one unpublished photo per image (`/photos`, `published=false`).
+   **A Reel** (the post's one medium is an MP4): on Instagram one `REELS`
+   container (`video_url`, the caption, `share_to_feed=true`), polled and
+   rebuilt like a carousel; on Facebook `/{page}/video_reels` with
+   `upload_phase=start`, then the hosted URL is handed to Meta's rupload host
+   (`file_url`, the token as `Authorization: OAuth …`), and the video is polled
+   until its upload is `complete`. A start, upload or video in `error` is made
+   again from scratch (twice at most), else refused (`container_error`). No
+   cover is set: Meta uses the first frame.
 4. the gate: the journal's `open` record is written and fsynced, then the one
-   irreversible call is made: `media_publish`, or `/feed` with `message` and
-   `attached_media`;
+   irreversible call is made: `media_publish`, `/feed` with `message` and
+   `attached_media`, or (a Facebook Reel) `video_reels` with
+   `upload_phase=finish`, `video_state=PUBLISHED` and the body as its
+   `description`;
 5. read back: the new post by the id the call returned (that post is ours,
    so it is `posted` even if Meta shows its text differently; the difference
    is logged), else, when the call failed or returned no id, by its text.
+   A Facebook Reel is read back by the video id its start returned, polled
+   until Meta calls it `published`; anything else after the call is
+   `unknown`, never failed.
 
 Everything before step 4 is reversible: unpublished containers and photos are
 never shown. The media PUT never follows a redirect. While steps 2, 3 and 5
@@ -463,7 +478,8 @@ call that failed or whose answer was lost is read back by its text; an
 attempt left `open` by a crash is looked up when the plugin starts again, and
 every minute while claiming is held. The account's posts since the start of
 the attempt's UTC day are listed (Instagram `/{ig-user}/media`, Facebook
-`/{page}/posts`), and a post whose text is **exactly** the approved body (by
+`/{page}/posts`, then `/{page}/videos` for a Reel, which counts only once Meta
+calls it published), and a post whose text is **exactly** the approved body (by
 SHA-256) is adopted: the draft becomes `posted` and is reported with the
 post's link. No match, more than one match, or a listing that cannot be read
 in full leaves it `unknown`: not reported, claiming held, until it is adopted
@@ -480,11 +496,14 @@ whitespace, or hold a carriage return.
 |---|---|---|
 | length | 2,200 characters | 63,206 characters |
 | hashtags | at most 30 | |
-| media | 1 to 10 JPEG images, each at most 8 MiB, aspect ratio 4:5 to 1.91:1 | 0 to 10 JPEG or PNG images, each at most 10 MiB |
+| media | 1 to 10 JPEG images, each at most 8 MiB, aspect ratio 4:5 to 1.91:1; or 1 MP4 (a Reel) up to 100 MiB | 0 to 10 JPEG or PNG images, each at most 10 MiB; or 1 MP4 (a Reel) up to 100 MiB |
 | text | not empty; no leading or trailing whitespace; no `\r` | same |
 | target | new posts only | new posts only |
 
-muster's own upload cap (5 MiB per image) also applies. muster's venue rules
+Images and a video never share a post. A Reel's duration and shape (3 to
+90 seconds, 9:16) are muster's rules, checked when the video is uploaded to the
+draft; Meta's own checks refuse anything else before the gate
+(`container_error`). muster's own upload cap (5 MiB per image) also applies. muster's venue rules
 (`internal/plugins/venue_rules.go`), which refuse a draft when it is filed,
 own these limits; the plugin keeps its copy as the last word at send time.
 

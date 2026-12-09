@@ -1,9 +1,15 @@
 // Instagram and Facebook through Meta's Graph API: the adapter kind that needs
 // no browser. A post is made in reversible steps first (the media are PUT to a
 // media host the publisher fetches them from; Instagram builds unpublished
-// containers, Facebook unpublished photos), then ONE irreversible call makes it
-// public: Instagram's media_publish, or Facebook's /feed. That call goes
-// through the poster's gate, which writes the journal's `open` record first.
+// containers, Facebook unpublished photos or an unpublished Reel video), then
+// ONE irreversible call makes it public: Instagram's media_publish, Facebook's
+// /feed, or Facebook's video_reels finish. That call goes through the poster's
+// gate, which writes the journal's `open` record first.
+//
+// A REEL is a post whose single medium is an MP4 (isReel): on Instagram a
+// REELS container (shared to the feed too), on Facebook a Page Reel
+// (video_reels start, rupload of the hosted URL, finish). Images and a video
+// never share a post, and a post carries at most one video.
 //
 // After that call only `posted` (read back) or `unknown` exist. An unknown
 // outcome is settled later by adoption: the account's own posts since the
@@ -38,20 +44,32 @@ export const REQUIRED_SCOPES: Readonly<Record<MetaVenue, readonly string[]>> = O
 /** At most this many media in one post (an Instagram carousel's children). */
 export const MAX_CAROUSEL = 10;
 
+/** A Reel's largest video. Meta takes more (Instagram 300 MB); this is muster's
+ * own cap (plugins.MaxVideoBytes), kept in step with it. */
+export const MAX_REEL_BYTES = 100 * 1024 * 1024;
+
+/** Where Facebook's resumable uploads go (Meta's rupload host). */
+export const DEFAULT_RUPLOAD_URL = "https://rupload.facebook.com";
+
+/** A post whose single medium is a video is a Reel. */
+export function isReel(media: readonly { contentType: string }[]): boolean {
+  return media.length === 1 && media[0]?.contentType === "video/mp4";
+}
+
 // These rules are the plugin's own last word at send time. Their owner is
 // muster's venue rules (internal/plugins/venue_rules.go), which refuse a draft
 // when it is filed; keep the two in step, and change muster's first.
 export const INSTAGRAM_LIMITS: SiteLimits = Object.freeze({
   maxLength: { post: 2200, reply: 0 },
   lengthRule: "code-points",
-  mediaTypes: { post: ["image/jpeg"], reply: [] },
+  mediaTypes: { post: ["image/jpeg", "video/mp4"], reply: [] },
   maxImages: { post: MAX_CAROUSEL, reply: 0 },
-  maxVideos: { post: 0, reply: 0 },
+  maxVideos: { post: 1, reply: 0 }, // a Reel
   mixMedia: false,
   emptyBodyWithMedia: false, // as on Facebook: adoption matches by text, so the text must say something
   exactText: true,
   maxImageBytes: 8 * 1024 * 1024,
-  maxVideoBytes: 0,
+  maxVideoBytes: MAX_REEL_BYTES,
   minMedia: 1,
   maxHashtags: 30,
   imageAspect: { min: 4 / 5, max: 1.91 },
@@ -60,14 +78,14 @@ export const INSTAGRAM_LIMITS: SiteLimits = Object.freeze({
 export const FACEBOOK_LIMITS: SiteLimits = Object.freeze({
   maxLength: { post: 63_206, reply: 0 },
   lengthRule: "code-points",
-  mediaTypes: { post: ["image/jpeg", "image/png"], reply: [] },
+  mediaTypes: { post: ["image/jpeg", "image/png", "video/mp4"], reply: [] },
   maxImages: { post: MAX_CAROUSEL, reply: 0 },
-  maxVideos: { post: 0, reply: 0 },
+  maxVideos: { post: 1, reply: 0 }, // a Page Reel
   mixMedia: false,
   emptyBodyWithMedia: false, // adoption matches by exact text: an empty caption cannot be told apart
   exactText: true,
   maxImageBytes: 10 * 1024 * 1024,
-  maxVideoBytes: 0,
+  maxVideoBytes: MAX_REEL_BYTES,
 }) as SiteLimits;
 
 export interface MetaTiming {
@@ -84,7 +102,12 @@ export interface MetaTiming {
   sinceSlackMs: number;
   /** Listing pages read before a listing counts as incomplete. */
   maxPages: number;
+  /** One medium's PUT and GET on the media host, and a Reel's rupload
+   * (a video is up to MAX_REEL_BYTES). Default DEFAULT_MEDIA_TIMEOUT_MS. */
+  mediaTimeoutMs?: number;
 }
+
+export const DEFAULT_MEDIA_TIMEOUT_MS = 300_000;
 
 export const DEFAULT_META_TIMING: MetaTiming = Object.freeze({
   requestTimeoutMs: 30_000,
@@ -196,6 +219,34 @@ export class Graph {
     return u.toString();
   }
 
+  /** Facebook's rupload of a hosted file into an unpublished Reel video: the
+   * token goes in the Authorization header ("OAuth <token>", Meta's form for
+   * rupload), and only to the configured rupload host. */
+  async rupload(videoId: string, fileUrl: string): Promise<void> {
+    const token = this.token();
+    if (!token) throw new GraphError(`no Graph API token in ${describeSecret(this.d.cfg.token)}`, 0, null, false);
+    const base = (this.d.cfg.rupload_url ?? DEFAULT_RUPLOAD_URL).replace(/\/+$/u, "");
+    const url = `${base}/video-upload/${this.d.cfg.graph_version}/${encodeURIComponent(videoId)}`;
+    let res: Response;
+    try {
+      res = await this.fetchFn(url, { method: "POST", headers: { Authorization: `OAuth ${token}`, file_url: fileUrl }, redirect: "error",
+        signal: AbortSignal.timeout(this.timing.mediaTimeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS) });
+    } catch (e) {
+      throw new GraphError(this.redact(`rupload ${videoId}: ${e instanceof Error ? e.message : String(e)}`), 0, null, true);
+    }
+    const text = await res.text().catch(() => "");
+    let json: { success?: unknown; error?: { message?: unknown; code?: unknown } } | null = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (res.status >= 200 && res.status < 300 && json?.success === true) return;
+    const code = typeof json?.error?.code === "number" ? json.error.code : null;
+    const msg = typeof json?.error?.message === "string" ? json.error.message : `HTTP ${res.status}`;
+    throw new GraphError(this.redact(`rupload ${videoId}: ${res.status} ${msg}`), res.status, code, res.status >= 500);
+  }
+
   async call(method: "GET" | "POST", path: string, params: Record<string, string> = {}, bearer?: string): Promise<Json> {
     const token = bearer ?? this.token();
     if (!token) throw new GraphError(`no Graph API token in ${describeSecret(this.d.cfg.token)}`, 0, null, false);
@@ -251,7 +302,7 @@ export class Graph {
    * approved. Returns the public URL. */
   async hostMedia(m: ApiMedia): Promise<string> {
     const mh = this.d.cfg.media_host;
-    const ext = m.contentType === "image/png" ? "png" : "jpg";
+    const ext = m.contentType === "image/png" ? "png" : m.contentType === "video/mp4" ? "mp4" : "jpg";
     const fill = (t: string) => t.replaceAll("{sha256}", m.sha256).replaceAll("{ext}", ext);
     const headers: Record<string, string> = { "Content-Type": m.contentType };
     if (mh.auth) {
@@ -261,11 +312,12 @@ export class Graph {
     }
     const putUrl = fill(mh.put_url);
     const publicUrl = fill(mh.public_url);
+    const timeout = Math.max(this.timing.requestTimeoutMs, this.timing.mediaTimeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS);
     try {
-      const put = await this.fetchFn(putUrl, { method: "PUT", headers, body: m.bytes as unknown as BodyInit, redirect: "error", signal: AbortSignal.timeout(this.timing.requestTimeoutMs) });
+      const put = await this.fetchFn(putUrl, { method: "PUT", headers, body: m.bytes as unknown as BodyInit, redirect: "error", signal: AbortSignal.timeout(timeout) });
       await put.arrayBuffer().catch(() => undefined);
       if (put.status < 200 || put.status >= 300) throw new Error(`PUT ${m.ref}: the media host answered ${put.status}`);
-      const got = await this.fetchFn(publicUrl, { signal: AbortSignal.timeout(this.timing.requestTimeoutMs) });
+      const got = await this.fetchFn(publicUrl, { signal: AbortSignal.timeout(timeout) });
       const bytes = new Uint8Array(await got.arrayBuffer());
       if (got.status !== 200) throw new Error(`GET ${m.ref}: the public URL answered ${got.status}`);
       const h = sha256Hex(bytes);
@@ -375,8 +427,40 @@ async function findPost(g: Graph, venue: MetaVenue, account: string, bodySha256:
     const ref = String(hit[ig ? "permalink" : "permalink_url"] ?? "") || String(hit["id"] ?? "");
     return { state: "found", ref, detail: `${venue} post ${String(hit["id"] ?? "")} has this exact text` };
   }
+  // A Facebook Reel's text is its video's description: look in the Page's
+  // videos too. Best effort: a hit there counts (found, or two: unsure), but a
+  // listing that cannot be read leaves the posts' answer as it was.
+  if (!ig) {
+    const v = await findPageVideo(g, account, bodySha256, sinceMs);
+    if (v) return v;
+  }
   if (!listing.complete) return { state: "unsure", detail: `the ${venue} listing since ${new Date(sinceMs).toISOString()} has more pages than were read` };
   return { state: "none", detail: `no ${venue} post since ${new Date(sinceMs).toISOString()} has this exact text` };
+}
+
+/** A Facebook Page video (a Reel) since `sinceMs` whose description hashes to
+ * `bodySha256`; null when there is none or the listing cannot be read. */
+async function findPageVideo(g: Graph, page: string, bodySha256: string, sinceMs: number): Promise<FindResult | null> {
+  let listing: { items: Json[]; complete: boolean };
+  try {
+    listing = await g.listSince(`/${page}/videos`, "id,description,created_time,permalink_url,status", "created_time", sinceMs);
+  } catch {
+    return null;
+  }
+  const hits = listing.items.filter((it) => sha256Hex(String(it["description"] ?? "")) === bodySha256);
+  if (hits.length >= 2) return { state: "unsure", detail: `${hits.length} facebook videos since ${new Date(sinceMs).toISOString()} have this exact text` };
+  const hit = hits[0];
+  if (!hit) return null;
+  const id = String(hit["id"] ?? "");
+  // A video with this text that Meta does not (yet) call published is not a post: never adopted.
+  const pub = reelStatus(hit).publishing;
+  if (pub !== "published" && pub !== "complete") return { state: "unsure", detail: `facebook video ${id} has this exact text but is not published (${pub || "no status"})` };
+  return { state: "found", ref: facebookUrl(String(hit["permalink_url"] ?? "")) || id, detail: `facebook video ${id} has this exact text` };
+}
+
+/** Facebook answers a video's permalink_url as a path ("/reel/1"): make it a URL. */
+export function facebookUrl(p: string): string {
+  return p.startsWith("/") ? `https://www.facebook.com${p}` : p;
 }
 
 /** Read back after the irreversible call: by the id the call returned when
@@ -476,12 +560,19 @@ async function waitContainer(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPostC
  * Returns the container to publish. Nothing here is public. */
 async function buildInstagram(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPostContext, urls: string[]): Promise<string | PostOutcome> {
   const ig = ctx.account;
+  const reel = isReel(ctx.media);
   let last = "";
   for (let attempt = 0; attempt <= T.rebuilds; attempt++) {
     if (attempt > 0) ctx.log(`instagram: rebuilding the containers (${last})`);
     try {
       let creation: string;
-      if (urls.length === 1) {
+      if (reel) {
+        // A Reel: one REELS container, shared to the feed as well as the Reels tab.
+        const params: Record<string, string> = { media_type: "REELS", video_url: urls[0] as string, caption: ctx.body, share_to_feed: "true" };
+        if (d.cfg.label_ai_generated) params["is_ai_generated"] = "true";
+        const c = await g.call("POST", `/${ig}/media`, params);
+        creation = String(c["id"] ?? "");
+      } else if (urls.length === 1) {
         const c = await g.call("POST", `/${ig}/media`, { image_url: urls[0] as string, caption: ctx.body });
         creation = String(c["id"] ?? "");
       } else {
@@ -543,6 +634,92 @@ async function buildFacebook(g: Graph, T: MetaTiming, ctx: ApiPostContext, urls:
   return ids;
 }
 
+/** A Facebook Reel video's state, from GET /{video-id}?fields=status. */
+function reelStatus(r: Json): { video: string; uploading: string; publishing: string; error: string } {
+  const st = (r["status"] ?? {}) as Record<string, unknown>;
+  const phase = (k: string) => (st[k] ?? {}) as { status?: unknown; publish_status?: unknown; errors?: unknown; error?: unknown };
+  const errs = [phase("uploading_phase"), phase("processing_phase"), phase("publishing_phase")]
+    .map((p) => p.errors ?? p.error).filter((e) => e !== undefined);
+  return {
+    video: String(st["video_status"] ?? ""),
+    uploading: String(phase("uploading_phase").status ?? ""),
+    publishing: String(phase("publishing_phase").publish_status ?? phase("publishing_phase").status ?? ""),
+    error: errs.length ? JSON.stringify(errs).slice(0, 300) : "",
+  };
+}
+
+/** Facebook: an unpublished Reel video (video_reels start, then rupload of
+ * the hosted URL), polled until its upload is complete. A start, upload or
+ * video that fails is made again from scratch (T.rebuilds times). Returns the
+ * video id to finish. Nothing here is public. */
+async function buildFacebookReel(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPostContext, url: string): Promise<string | PostOutcome> {
+  let last = "";
+  for (let tryNo = 0; tryNo <= T.rebuilds; tryNo++) {
+    if (tryNo > 0) ctx.log(`facebook: starting the reel again (${last})`);
+    try {
+      const st = await g.call("POST", `/${ctx.account}/video_reels`, { upload_phase: "start" });
+      const id = String(st["video_id"] ?? "");
+      if (!id) {
+        last = "the start answer has no video_id";
+        continue;
+      }
+      await g.rupload(id, url);
+      await ctx.keepAlive();
+      const end = d.now() + T.pollTimeoutMs;
+      for (;;) {
+        const s = reelStatus(await g.call("GET", `/${id}`, { fields: "status" }));
+        if (s.video === "error" || s.video === "expired" || s.uploading === "error") {
+          last = `video ${id} is ${s.video || s.uploading}${s.error ? `: ${s.error}` : ""}`;
+          break;
+        }
+        if (s.uploading === "complete") return id;
+        if (d.now() >= end) {
+          last = `video ${id} still uploading after ${T.pollTimeoutMs / 1000}s`;
+          break;
+        }
+        await ctx.keepAlive();
+        await d.sleep(T.pollStepMs);
+      }
+    } catch (e) {
+      last = errText(e);
+    }
+  }
+  return refused("container_error", `facebook: no reel video ready to publish after ${T.rebuilds + 1} tries: ${last}`);
+}
+
+/** After the finish call of a Facebook Reel: the video OUR start made is read
+ * back by its id until Meta says it is published (posted), else unknown —
+ * never failed, even when Meta reports an error after the call. */
+async function readBackFacebookReel(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPostContext, id: string,
+  gateAt: number, why: string): Promise<PostOutcome> {
+  const end = d.now() + T.pollTimeoutMs;
+  let lastSeen = "";
+  for (let i = 0; ; i++) {
+    if (i > 0) {
+      await ctx.keepAlive();
+      await d.sleep(T.pollStepMs);
+    }
+    try {
+      const r = await g.call("GET", `/${id}`, { fields: "id,description,permalink_url,status" });
+      const s = reelStatus(r);
+      if (s.publishing === "published" || s.publishing === "complete") {
+        const same = sha256Hex(String(r["description"] ?? "")) === ctx.bodySha256;
+        if (same === false) ctx.log(`facebook: reel ${id} reads back with a text other than the approved body`);
+        return { phase: "clicked", state: "posted", ref: facebookUrl(String(r["permalink_url"] ?? "")) || id,
+          detail: `facebook reel ${id} read back published${same ? "" : " (its text differs from the approved body)"}` };
+      }
+      lastSeen = `video ${id} is ${s.video || "?"}, publishing ${s.publishing || "?"}${s.error ? `: ${s.error}` : ""}`;
+      if (s.video === "error") break; // after the call: unknown, never failed
+    } catch (e) {
+      lastSeen = errText(e);
+    }
+    if (d.now() >= end) break;
+  }
+  const f = await findPost(g, "facebook", ctx.account, ctx.bodySha256, gateAt - T.sinceSlackMs);
+  if (f.state === "found") return { phase: "clicked", state: "posted", ref: f.ref, detail: `${why}; found by its text: ${f.detail}` };
+  return { phase: "clicked", state: "unknown", detail: `${why}; reel ${id} not read back as published: ${lastSeen}; ${f.detail}` };
+}
+
 export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
   const g = new Graph(deps);
   const T = deps.timing ?? DEFAULT_META_TIMING;
@@ -557,10 +734,26 @@ export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
     async post(ctx: ApiPostContext): Promise<PostOutcome> {
       if (ctx.media.length > MAX_CAROUSEL) return refused("media_count", `${ctx.media.length} media; a ${venue} post takes at most ${MAX_CAROUSEL}`);
       if (ig && ctx.media.length === 0) return refused("media_count", "an instagram post needs at least one image");
+      const reel = isReel(ctx.media);
+      if (!reel && ctx.media.some((x) => x.contentType.startsWith("video/"))) {
+        return refused("media_count", `a ${venue} reel is one video alone: not ${ctx.media.length} media with a video among them`);
+      }
       const pre = await preflight(g, deps, venue, ctx);
       if (pre) return pre;
       const urls = await hostAll(g, ctx);
       if (!Array.isArray(urls)) return urls;
+
+      if (!ig && reel) {
+        const video = await buildFacebookReel(g, deps, T, ctx, urls[0] as string);
+        if (typeof video !== "string") return video;
+        const params: Record<string, string> = { upload_phase: "finish", video_id: video, video_state: "PUBLISHED", description: ctx.body };
+        if (deps.cfg.label_ai_generated) params["is_ai_generated"] = "true";
+        const gateAt = deps.now();
+        const r = await ctx.submit(() => g.call("POST", `/${ctx.account}/video_reels`, params));
+        // Our start made this video: read it back by its id either way.
+        return readBackFacebookReel(g, deps, T, ctx, video, gateAt,
+          r.ok ? "video_reels finish answered" : `video_reels finish failed or its answer was lost (${errText(r.error)})`);
+      }
 
       let call: () => Promise<Json>;
       if (ig) {
