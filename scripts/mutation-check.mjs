@@ -139,8 +139,11 @@ const MUTANTS = [
   ["MR06-fb-reel-unknown-not-posted", "src/sites/meta.ts", "return { phase: \"clicked\", state: \"unknown\", detail: `${why}; reel ${id}", "return { phase: \"clicked\", state: \"posted\", detail: `${why}; reel ${id}", "test/meta.test.ts", "an error after finish is unknown"],
   ["MR07-rupload-oauth-header", "src/sites/meta.ts", "headers: { Authorization: `OAuth ${token}`, file_url: fileUrl }", "headers: { Authorization: `Bearer ${token}`, file_url: fileUrl }", "test/meta.test.ts", "facebook reel: video_reels start"],
   ["MR08-reel-max-bytes", "src/sites/meta.ts", "export const MAX_REEL_BYTES = 100 * 1024 * 1024;", "export const MAX_REEL_BYTES = 100 * 1024 * 1024 + 1;", "test/meta.test.ts", "reel rules: MP4 up to MAX_REEL_BYTES"],
-  ["MR09-ig-reel-share-to-feed", "src/sites/meta.ts", "caption: ctx.body, share_to_feed: \"true\" };", "caption: ctx.body };", "test/meta.test.ts", "instagram reel: ONE REELS container"],
-  ["MR10-ai-label-only-when-configured", "src/sites/meta.ts", "if (d.cfg.label_ai_generated) params[\"is_ai_generated\"] = \"true\";", "params[\"is_ai_generated\"] = \"true\";", "test/meta.test.ts", "instagram reel: ONE REELS container"],
+  ["MR09-ig-reel-share-to-feed", "src/sites/meta.ts", "share_to_feed: \"true\", ...ai });", "...ai });", "test/meta.test.ts", "instagram reel: ONE REELS container"],
+  ["MR10-ai-label-only-when-configured", "src/sites/meta.ts", "d.cfg.label_ai_generated ? { is_ai_generated: \"true\" } : {}", "{ is_ai_generated: \"true\" }", "test/meta.test.ts", "instagram reel: ONE REELS container"],
+  ["MR11-ai-label-on-ig-image", "src/sites/meta.ts", "{ image_url: urls[0] as string, caption: ctx.body, ...ai }", "{ image_url: urls[0] as string, caption: ctx.body }", "test/meta.test.ts", "instagram AI label: on the single IMAGE container"],
+  ["MR12-ai-label-on-ig-carousel", "src/sites/meta.ts", "children: children.join(\",\"), caption: ctx.body, ...ai }", "children: children.join(\",\"), caption: ctx.body }", "test/meta.test.ts", "instagram AI label: on the single IMAGE container"],
+  ["MR13-ai-label-never-on-carousel-child", "src/sites/meta.ts", "{ image_url: u, is_carousel_item: \"true\" }", "{ image_url: u, is_carousel_item: \"true\", ...ai }", "test/meta.test.ts", "instagram AI label: on the single IMAGE container"],
   ["M39-config-unknown-keys", "src/config.ts", "for (const k of Object.keys(obj)) if (!allowed.has(k)) throw", "for (const k of Object.keys(obj)) if (false) throw", "test/config.test.ts", "unknown keys are refused"],
 ];
 
