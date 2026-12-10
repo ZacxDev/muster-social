@@ -1,6 +1,6 @@
 {
   "name": "muster-social",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "muster plugin: post owner-approved outbound drafts to social sites from the owner's own signed-in browser",
   "license": "MIT",
   "type": "module",
