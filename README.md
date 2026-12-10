@@ -370,7 +370,7 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `meta.media_host.auth_header` | `Authorization` | |
 | `meta.media_host.auth_file` or `.auth_env` | none | the header's value |
 | `meta.rupload_url` | `https://rupload.facebook.com` | where a Facebook Reel's video is uploaded from its hosted URL (the token is sent there) |
-| `meta.label_ai_generated` | false | mark every Reel as made with AI (Meta's `is_ai_generated`) |
+| `meta.label_ai_generated` | false | mark every Instagram post (image, carousel, Reel) and every Facebook Reel as made with AI (Meta's `is_ai_generated`; on a carousel it is set on the carousel, as Meta does not take it on carousel items). Facebook photo and text posts are not labelled: Meta's `/photos` and `/feed` take no such field |
 
 ## Instagram and Facebook (Graph API)
 

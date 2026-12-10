@@ -61,7 +61,9 @@ export interface MetaConfig {
   /** Facebook's resumable-upload host (a Page Reel's video); default
    * https://rupload.facebook.com. The token is sent to it. */
   rupload_url?: string;
-  /** Mark every Reel as made with AI (Meta's is_ai_generated). Default false. */
+  /** Mark every Instagram post (image, carousel, Reel) and every Facebook Reel
+   * as made with AI (Meta's is_ai_generated). Facebook photo/text posts cannot
+   * carry it: /photos and /feed take no such field. Default false. */
   label_ai_generated?: boolean;
 }
 

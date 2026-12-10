@@ -561,6 +561,10 @@ async function waitContainer(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPostC
 async function buildInstagram(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPostContext, urls: string[]): Promise<string | PostOutcome> {
   const ig = ctx.account;
   const reel = isReel(ctx.media);
+  // The AI label goes on the container that is published (REELS, single IMAGE,
+  // CAROUSEL) — never on a carousel child: Meta's IG User Media reference says
+  // is_ai_generated is "Not available for carousel children".
+  const ai: Record<string, string> = d.cfg.label_ai_generated ? { is_ai_generated: "true" } : {};
   let last = "";
   for (let attempt = 0; attempt <= T.rebuilds; attempt++) {
     if (attempt > 0) ctx.log(`instagram: rebuilding the containers (${last})`);
@@ -568,12 +572,10 @@ async function buildInstagram(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPost
       let creation: string;
       if (reel) {
         // A Reel: one REELS container, shared to the feed as well as the Reels tab.
-        const params: Record<string, string> = { media_type: "REELS", video_url: urls[0] as string, caption: ctx.body, share_to_feed: "true" };
-        if (d.cfg.label_ai_generated) params["is_ai_generated"] = "true";
-        const c = await g.call("POST", `/${ig}/media`, params);
+        const c = await g.call("POST", `/${ig}/media`, { media_type: "REELS", video_url: urls[0] as string, caption: ctx.body, share_to_feed: "true", ...ai });
         creation = String(c["id"] ?? "");
       } else if (urls.length === 1) {
-        const c = await g.call("POST", `/${ig}/media`, { image_url: urls[0] as string, caption: ctx.body });
+        const c = await g.call("POST", `/${ig}/media`, { image_url: urls[0] as string, caption: ctx.body, ...ai });
         creation = String(c["id"] ?? "");
       } else {
         const children: string[] = [];
@@ -594,7 +596,7 @@ async function buildInstagram(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPost
           last = bad;
           continue;
         }
-        const c = await g.call("POST", `/${ig}/media`, { media_type: "CAROUSEL", children: children.join(","), caption: ctx.body });
+        const c = await g.call("POST", `/${ig}/media`, { media_type: "CAROUSEL", children: children.join(","), caption: ctx.body, ...ai });
         creation = String(c["id"] ?? "");
       }
       if (!creation) {
