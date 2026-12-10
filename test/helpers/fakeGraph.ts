@@ -287,6 +287,10 @@ export class FakeGraph {
       } else if (!form.get("image_url")) {
         return this.err(res, 400, "image_url is required");
       }
+      // Meta, IG User Media reference: is_ai_generated is "Not available for carousel children".
+      if (form.get("is_carousel_item") === "true" && form.has("is_ai_generated")) {
+        return this.err(res, 400, "is_ai_generated is not available for carousel children");
+      }
       this.containerForms.push(Object.fromEntries(form.entries()));
       const imageUrl = form.get("image_url");
       if (imageUrl) {

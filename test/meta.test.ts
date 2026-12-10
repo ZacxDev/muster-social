@@ -760,9 +760,52 @@ test("reels: the AI label is sent on both venues only when configured", async ()
   assert.equal((await w.poster.handle(claim(72, "AI reel FB", "facebook", reelMedia(13)))).action, "posted");
   assert.equal(g.containerForms[0]?.["is_ai_generated"], "true");
   assert.equal([...g.videos.values()][0]?.aiGenerated, true);
-  // a carousel is never labelled (Meta: not on carousel children; this plugin labels reels only)
-  assert.equal((await w.poster.handle(claim(73, "AI carousel", "instagram", covers(2)))).action, "posted");
-  assert.ok(g.containerForms.slice(1).every((f) => !("is_ai_generated" in f)));
+});
+
+/** The form of every POST to a Graph path ending in `suffix`. */
+const graphForms = (suffix: string) => g.requests
+  .filter((r) => r.method === "POST" && r.path.startsWith(`/${VERSION}/`) && r.path.endsWith(suffix))
+  .map((r) => Object.fromEntries(new URLSearchParams(r.body)));
+
+test("instagram AI label: on the single IMAGE container and the CAROUSEL container, never on a carousel child", async () => {
+  const w = world({ aiLabel: true });
+  assert.equal((await w.poster.handle(claim(73, "AI image", "instagram", covers(1)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(74, "AI carousel", "instagram", covers(3, 1)))).action, "posted");
+  const forms = g.containerForms;
+  assert.equal(forms.length, 5, "one image container, three children, one carousel");
+  const single = forms[0] ?? {};
+  assert.equal(single["caption"], "AI image");
+  assert.equal(single["is_ai_generated"], "true");
+  const children = forms.filter((f) => f["is_carousel_item"] === "true");
+  assert.equal(children.length, 3);
+  assert.ok(children.every((f) => !("is_ai_generated" in f)), "Meta: not available for carousel children");
+  const carousel = forms.find((f) => f["media_type"] === "CAROUSEL") ?? {};
+  assert.equal(carousel["caption"], "AI carousel");
+  assert.equal(carousel["is_ai_generated"], "true");
+  assert.equal(g.publishCount("instagram"), 2);
+});
+
+test("AI label off (the default): no is_ai_generated on any Instagram container or any Facebook call", async () => {
+  const w = world();
+  assert.equal((await w.poster.handle(claim(75, "Plain image", "instagram", covers(1)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(76, "Plain carousel", "instagram", covers(2, 2)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(77, "Plain reel", "instagram", reelMedia(16)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(78, "Plain FB", "facebook", covers(2, 3)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(79, "Plain FB reel", "facebook", reelMedia(17)))).action, "posted");
+  assert.equal(g.containerForms.length, 1 + 3 + 1, "positive control: every IG container was seen");
+  assert.ok(g.containerForms.every((f) => !("is_ai_generated" in f)));
+  const fb = [...graphForms(`/${PAGE}/photos`), ...graphForms(`/${PAGE}/feed`), ...graphForms(`/${PAGE}/video_reels`)];
+  assert.equal(fb.length, 2 + 1 + 2, "positive control: two photos, one feed, reel start+finish");
+  assert.ok(fb.every((f) => !("is_ai_generated" in f)));
+  assert.equal([...g.videos.values()][0]?.aiGenerated, false);
+});
+
+test("facebook AI label: Page photo posts carry none — Meta documents no is_ai_generated on /photos or /feed", async () => {
+  const w = world({ aiLabel: true });
+  assert.equal((await w.poster.handle(claim(82, "AI FB photos", "facebook", covers(2, 4)))).action, "posted");
+  const fb = [...graphForms(`/${PAGE}/photos`), ...graphForms(`/${PAGE}/feed`)];
+  assert.equal(fb.length, 3, "positive control: two photos, one feed");
+  assert.ok(fb.every((f) => !("is_ai_generated" in f)));
 });
 
 test("reels: two videos, or a video with an image, are refused on both venues; a JPEG carousel still posts as before", async () => {
