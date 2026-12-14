@@ -125,6 +125,34 @@ export interface Clicked {
   /** For posted: the post's URL (reported as external_ref). */
   ref?: string;
   detail: string;
+  /** An API venue sharing its posts to a story (meta.share_to_story): what
+   * the story is made of. Set only on a posted outcome, and only from the
+   * post's own hosted, hash-checked media. */
+  story?: StorySource;
+}
+
+/** A story's medium: one of its post's own hosted URLs (the same URL the
+ * publisher fetched for the post, whose bytes were checked against the
+ * approved hash). */
+export interface StorySource {
+  kind: "image" | "video";
+  url: string;
+}
+
+/** A story's outcome. `failed`: nothing was published (it failed before its
+ * gate). `unknown`: the irreversible call was made and did not answer with an
+ * id. A story never changes its post's outcome. */
+export type StoryOutcome =
+  | { state: "posted"; ref: string; detail: string }
+  | { state: "failed" | "unknown"; detail: string };
+
+export interface ApiStoryContext {
+  account: string;
+  source: StorySource;
+  /** The story's own gate: journals `story_open` (fsync), then the call, once. */
+  submit: ApiSubmitGate;
+  keepAlive: () => Promise<void>;
+  log: (msg: string) => void;
 }
 
 export type PostOutcome = Refused | Clicked;
@@ -239,6 +267,11 @@ export interface ApiAdapter extends AdapterBase {
   /** Find the account's own post whose text hashes to `bodySha256`, made at or
    * after `sinceMs`. Used to adopt a post whose outcome was unknown. */
   findPost(account: string, bodySha256: string, sinceMs: number): Promise<FindResult>;
+  /** Is every post also to be shared to a story (meta.share_to_story)? */
+  sharesStories?: boolean;
+  /** Publish a story from a posted outcome's `story` source. Runs only after
+   * the post's outcome is journaled as posted. */
+  shareStory?(ctx: ApiStoryContext): Promise<StoryOutcome>;
 }
 
 export type Adapter = SiteAdapter | ApiAdapter;

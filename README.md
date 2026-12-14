@@ -371,6 +371,7 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `meta.media_host.auth_file` or `.auth_env` | none | the header's value |
 | `meta.rupload_url` | `https://rupload.facebook.com` | where a Facebook Reel's video is uploaded from its hosted URL (the token is sent there) |
 | `meta.label_ai_generated` | false | mark every Instagram post (image, carousel, Reel) and every Facebook Reel as made with AI (Meta's `is_ai_generated`; on a carousel it is set on the carousel, as Meta does not take it on carousel items). Facebook photo and text posts are not labelled: Meta's `/photos` and `/feed` take no such field |
+| `meta.share_to_story` | false | after each Instagram and Facebook post or Reel is read back as posted, also publish a **story** of it on the same network: the post's first image, or its video (see "Sharing each post to a story"). A story never changes the post's result. Off: nothing about posting changes |
 
 ## Instagram and Facebook (Graph API)
 
@@ -470,6 +471,46 @@ Everything before step 4 is reversible: unpublished containers and photos are
 never shown. The media PUT never follows a redirect. While steps 2, 3 and 5
 run, the claim's lease is renewed (`/plugin/v1/drafts/{id}/renew`, at most
 every 45 s), so a slow carousel is not refused for its lease.
+
+### Sharing each post to a story (`meta.share_to_story`)
+
+Meta's API has no "share this post to your story" (the phone's sticker), so
+with `meta.share_to_story: true` each post is followed by a **separate**
+story made from the post's own media: the same hosted URL the post was made
+from, whose bytes were checked against the approved hash (no other source).
+Stories carry no caption.
+
+| post | story |
+|---|---|
+| Instagram image or carousel | its **first** image: a container with `media_type=STORIES` and `image_url`, polled to `FINISHED`, then `media_publish` |
+| Instagram Reel | the same video: `media_type=STORIES` and `video_url`, polled to `FINISHED`, then `media_publish` |
+| Facebook photo post | its **first** image: an unpublished photo (`/photos`, `published=false`), then `/{page}/photo_stories` with its `photo_id` |
+| Facebook Reel | the same video: `/{page}/video_stories` with `upload_phase=start`, the rupload of the hosted URL (as for a Reel), the upload polled to `complete`, then `upload_phase=finish` with the `video_id` |
+| Facebook text post | none (nothing to show) |
+
+The rules:
+
+- The story is made only **after** the post is read back as posted and that
+  outcome is journaled. A post that is unknown gets no story; one adopted
+  later gets none either, and its result says so.
+- A story never fails, pauses or re-sends its post. Its outcome is added to
+  the result's detail: `instagram post <id> read back; story <id>`, or
+  `; story FAILED: <why>` (nothing was published), or
+  `; story outcome UNKNOWN (not retried): <why>` (its publishing call was made
+  but did not answer with an id).
+- At most one story per draft, never retried: the journal's `story_open` record
+  is fsynced before the story's publishing call, and a story is made only in
+  the run that made the post. A crash between the post and its story is
+  reported as `; story not published: the plugin stopped between the post and
+  its story`; a crash during the story call as an unknown story.
+- The story's publishing call is not made when under 30 s of the claim's
+  lease is left (the post's result is reported after its story).
+
+The token needs no scope beyond the posts' own (`instagram_content_publish`,
+`pages_manage_posts`) as far as Meta's reference reads; unverified live.
+Also untested live: whether Instagram takes the 4:5 feed images as stories as
+they are (nothing is cropped or resized here), and whether `is_ai_generated`
+applies to a story (it is not sent on one).
 
 ### An unknown outcome is adopted, or stays unknown
 

@@ -25,8 +25,8 @@ import { sha256Hex } from "../media.ts";
 import type { MetaConfig, SecretRef } from "../config.ts";
 import {
   refused,
-  type AccountCheck, type ApiAdapter, type ApiMedia, type ApiPostContext, type FindResult, type OutboundTarget,
-  type PostOutcome, type SiteLimits, type TargetKind,
+  type AccountCheck, type ApiAdapter, type ApiMedia, type ApiPostContext, type ApiStoryContext, type FindResult, type OutboundTarget,
+  type PostOutcome, type SiteLimits, type StoryOutcome, type TargetKind,
 } from "./types.ts";
 
 export type MetaVenue = "instagram" | "facebook";
@@ -543,7 +543,7 @@ async function hostAll(g: Graph, ctx: ApiPostContext): Promise<string[] | PostOu
 type Status = "FINISHED" | "IN_PROGRESS" | "ERROR" | "EXPIRED" | "PUBLISHED" | string;
 
 /** Poll one container until it leaves IN_PROGRESS (or the poll times out). */
-async function waitContainer(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiPostContext, id: string): Promise<{ status: Status; detail: string }> {
+async function waitContainer(g: Graph, d: MetaDeps, T: MetaTiming, ctx: { keepAlive: () => Promise<void> }, id: string): Promise<{ status: Status; detail: string }> {
   const end = d.now() + T.pollTimeoutMs;
   for (;;) {
     const r = await g.call("GET", `/${id}`, { fields: "status_code,status" });
@@ -650,6 +650,23 @@ function reelStatus(r: Json): { video: string; uploading: string; publishing: st
   };
 }
 
+/** Poll a Facebook video (a Reel's or a story's) until its upload is
+ * complete: null, else why not (error, expired, or still uploading at the
+ * poll timeout). */
+async function waitUploaded(g: Graph, d: MetaDeps, T: MetaTiming, ctx: { keepAlive: () => Promise<void> }, id: string): Promise<string | null> {
+  const end = d.now() + T.pollTimeoutMs;
+  for (;;) {
+    const s = reelStatus(await g.call("GET", `/${id}`, { fields: "status" }));
+    if (s.video === "error" || s.video === "expired" || s.uploading === "error") {
+      return `video ${id} is ${s.video || s.uploading}${s.error ? `: ${s.error}` : ""}`;
+    }
+    if (s.uploading === "complete") return null;
+    if (d.now() >= end) return `video ${id} still uploading after ${T.pollTimeoutMs / 1000}s`;
+    await ctx.keepAlive();
+    await d.sleep(T.pollStepMs);
+  }
+}
+
 /** Facebook: an unpublished Reel video (video_reels start, then rupload of
  * the hosted URL), polled until its upload is complete. A start, upload or
  * video that fails is made again from scratch (T.rebuilds times). Returns the
@@ -667,21 +684,9 @@ async function buildFacebookReel(g: Graph, d: MetaDeps, T: MetaTiming, ctx: ApiP
       }
       await g.rupload(id, url);
       await ctx.keepAlive();
-      const end = d.now() + T.pollTimeoutMs;
-      for (;;) {
-        const s = reelStatus(await g.call("GET", `/${id}`, { fields: "status" }));
-        if (s.video === "error" || s.video === "expired" || s.uploading === "error") {
-          last = `video ${id} is ${s.video || s.uploading}${s.error ? `: ${s.error}` : ""}`;
-          break;
-        }
-        if (s.uploading === "complete") return id;
-        if (d.now() >= end) {
-          last = `video ${id} still uploading after ${T.pollTimeoutMs / 1000}s`;
-          break;
-        }
-        await ctx.keepAlive();
-        await d.sleep(T.pollStepMs);
-      }
+      const why = await waitUploaded(g, d, T, ctx, id);
+      if (why === null) return id;
+      last = why;
     } catch (e) {
       last = errText(e);
     }
@@ -722,6 +727,62 @@ async function readBackFacebookReel(g: Graph, d: MetaDeps, T: MetaTiming, ctx: A
   return { phase: "clicked", state: "unknown", detail: `${why}; reel ${id} not read back as published: ${lastSeen}; ${f.detail}` };
 }
 
+/** A story of a post that is already up, from that post's own hosted media
+ * (no rebuilds: a story that cannot be made is reported, never retried).
+ * Everything before the gate is reversible: an unpublished container, an
+ * unpublished photo, an unfinished story video. The gate's call publishes it.
+ *
+ * Instagram: a STORIES container (image_url, or video_url for a Reel's video),
+ * polled to FINISHED, then media_publish. Facebook: an unpublished photo, then
+ * /photo_stories with its photo_id; or /video_stories start, the rupload of
+ * the hosted URL, upload complete, then /video_stories finish. A story carries
+ * no caption (Meta's story calls take none). */
+async function shareStory(g: Graph, d: MetaDeps, T: MetaTiming, venue: MetaVenue, sc: ApiStoryContext): Promise<StoryOutcome> {
+  const { account, source } = sc;
+  let call: () => Promise<Json>;
+  try {
+    if (venue === "instagram") {
+      const media: Record<string, string> = source.kind === "video" ? { video_url: source.url } : { image_url: source.url };
+      const c = await g.call("POST", `/${account}/media`, { media_type: "STORIES", ...media });
+      const id = String(c["id"] ?? "");
+      if (!id) return { state: "failed", detail: "the story container answer has no id" };
+      const s = await waitContainer(g, d, T, sc, id);
+      if (s.status !== "FINISHED") return { state: "failed", detail: `story container ${id} is ${s.status}: ${s.detail}` };
+      call = () => g.call("POST", `/${account}/media_publish`, { creation_id: id });
+    } else if (source.kind === "image") {
+      const r = await g.call("POST", `/${account}/photos`, { url: source.url, published: "false" });
+      const photo = String(r["id"] ?? "");
+      if (!photo) return { state: "failed", detail: "the story's unpublished photo answer has no id" };
+      call = () => g.call("POST", `/${account}/photo_stories`, { photo_id: photo });
+    } else {
+      const st = await g.call("POST", `/${account}/video_stories`, { upload_phase: "start" });
+      const video = String(st["video_id"] ?? "");
+      if (!video) return { state: "failed", detail: "the story's video_stories start answer has no video_id" };
+      await g.rupload(video, source.url);
+      await sc.keepAlive();
+      const why = await waitUploaded(g, d, T, sc, video);
+      if (why !== null) return { state: "failed", detail: `the story's ${why}` };
+      call = () => g.call("POST", `/${account}/video_stories`, { upload_phase: "finish", video_id: video });
+    }
+  } catch (e) {
+    return { state: "failed", detail: errText(e) };
+  }
+  const r = await sc.submit(call); // the journal's story_open record is written inside, before the call
+  if (!r.ok) return { state: "unknown", detail: `the story call failed or its answer was lost: ${errText(r.error)}` };
+  // Instagram's media_publish answers {id}; Facebook's story calls {success, post_id}.
+  const id = String(r.value["id"] ?? r.value["post_id"] ?? "");
+  if (!id) return { state: "unknown", detail: "the story call answered without an id" };
+  return { state: "posted", ref: id, detail: `story ${id}` };
+}
+
+/** A posted outcome of a post with media gets its story source when stories
+ * are on: the post's first hosted image, or its video. */
+function withStory(d: MetaDeps, out: PostOutcome, urls: string[], reel: boolean): PostOutcome {
+  const url = urls[0];
+  if (!d.cfg.share_to_story || out.phase !== "clicked" || out.state !== "posted" || !url) return out;
+  return { ...out, story: { kind: reel ? "video" : "image", url } };
+}
+
 export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
   const g = new Graph(deps);
   const T = deps.timing ?? DEFAULT_META_TIMING;
@@ -733,6 +794,8 @@ export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
     parseTarget: parsePostOnly(venue),
     checkAccount: (account) => checkAccount(g, venue, account, deps.now()),
     findPost: (account, sha, since) => findPost(g, venue, account, sha, since),
+    ...(deps.cfg.share_to_story ? { sharesStories: true } : {}),
+    shareStory: (sc) => shareStory(g, deps, T, venue, sc),
     async post(ctx: ApiPostContext): Promise<PostOutcome> {
       if (ctx.media.length > MAX_CAROUSEL) return refused("media_count", `${ctx.media.length} media; a ${venue} post takes at most ${MAX_CAROUSEL}`);
       if (ig && ctx.media.length === 0) return refused("media_count", "an instagram post needs at least one image");
@@ -753,8 +816,8 @@ export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
         const gateAt = deps.now();
         const r = await ctx.submit(() => g.call("POST", `/${ctx.account}/video_reels`, params));
         // Our start made this video: read it back by its id either way.
-        return readBackFacebookReel(g, deps, T, ctx, video, gateAt,
-          r.ok ? "video_reels finish answered" : `video_reels finish failed or its answer was lost (${errText(r.error)})`);
+        return withStory(deps, await readBackFacebookReel(g, deps, T, ctx, video, gateAt,
+          r.ok ? "video_reels finish answered" : `video_reels finish failed or its answer was lost (${errText(r.error)})`), urls, reel);
       }
 
       let call: () => Promise<Json>;
@@ -774,9 +837,9 @@ export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
       const r = await ctx.submit(call); // the journal's open record is written inside, before the call
       if (r.ok) {
         const id = String(r.value["id"] ?? "") || null;
-        return readBack(g, deps, T, venue, ctx, id, gateAt, `${ig ? "media_publish" : "/feed"} answered`);
+        return withStory(deps, await readBack(g, deps, T, venue, ctx, id, gateAt, `${ig ? "media_publish" : "/feed"} answered`), urls, reel);
       }
-      return readBack(g, deps, T, venue, ctx, null, gateAt, `${ig ? "media_publish" : "/feed"} failed or its answer was lost (${errText(r.error)})`);
+      return withStory(deps, await readBack(g, deps, T, venue, ctx, null, gateAt, `${ig ? "media_publish" : "/feed"} failed or its answer was lost (${errText(r.error)})`), urls, reel);
     },
   };
 }
