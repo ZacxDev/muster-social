@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkBaseUrl } from "./muster/client.ts";
-import type { Venue } from "./sites/types.ts";
+import { isVenue, VENUES, type Venue } from "./sites/types.ts";
 
 export interface SiteConfig {
   enabled: boolean;
@@ -67,7 +67,9 @@ export interface MetaConfig {
   label_ai_generated?: boolean;
   /** After each Instagram and Facebook post (or Reel) is read back as
    * posted, also publish a story of it on the same network: the post's first
-   * image, or its video. A story never changes the post's result. Default false. */
+   * image, or its video. A story never changes the post's result. Never on
+   * the story venues (instagram_story, facebook_story): their post IS a story.
+   * Default false. */
   share_to_story?: boolean;
 }
 
@@ -84,7 +86,7 @@ export interface Config {
   check_interval_seconds: number;
   browser: BrowserConfig;
   sites: Partial<Record<Venue, SiteConfig>>;
-  /** Present when instagram or facebook is configured. */
+  /** Present when a Graph API venue (META_VENUES) is configured. */
   meta?: MetaConfig;
 }
 
@@ -119,10 +121,12 @@ const TOP = new Set(["server_url", "allow_insecure_http", "token_file", "state_d
 const META = new Set(["graph_version", "graph_url", "token_file", "token_env", "app_token_file", "app_token_env", "media_host",
   "rupload_url", "label_ai_generated", "share_to_story"]);
 const MEDIA_HOST = new Set(["put_url", "public_url", "auth_header", "auth_file", "auth_env"]);
-export const META_VENUES: readonly Venue[] = ["instagram", "facebook"];
+/** The Graph API venues. The story venues publish on the same accounts as
+ * instagram / facebook, and each is off unless its own sites.<venue> is set. */
+export const META_VENUES: readonly Venue[] = ["instagram", "facebook", "instagram_story", "facebook_story"];
 const BROWSER = new Set(["user_data_dir", "channel", "executable_path", "headless"]);
 const SITE = new Set(["enabled", "account", "min_gap_seconds", "allow_mentions", "max_length"]);
-const SITE_DEFAULT_GAP: Record<Venue, number> = { x: 900, linkedin: 1800, instagram: 3600, facebook: 3600 };
+const SITE_DEFAULT_GAP: Record<Venue, number> = { x: 900, linkedin: 1800, instagram: 3600, facebook: 3600, instagram_story: 3600, facebook_story: 3600 };
 
 function unknownKeys(obj: Record<string, unknown>, allowed: Set<string>, where: string): void {
   for (const k of Object.keys(obj)) if (!allowed.has(k)) throw new Error(`config: unknown key ${where}${k}`);
@@ -168,9 +172,7 @@ export function parseConfig(raw: unknown): Config {
   if (!isObj(sitesRaw)) throw new Error("config: sites is an object");
   const sites: Partial<Record<Venue, SiteConfig>> = {};
   for (const [name, sv] of Object.entries(sitesRaw)) {
-    if (name !== "x" && name !== "linkedin" && name !== "instagram" && name !== "facebook") {
-      throw new Error(`config: unknown site sites.${name} (known: x, linkedin, instagram, facebook)`);
-    }
+    if (!isVenue(name)) throw new Error(`config: unknown site sites.${name} (known: ${VENUES.join(", ")})`);
     if (!isObj(sv)) throw new Error(`config: sites.${name} is an object`);
     unknownKeys(sv, SITE, `sites.${name}.`);
     const enabled = bool(sv["enabled"], true, `sites.${name}.enabled`);
@@ -179,7 +181,7 @@ export function parseConfig(raw: unknown): Config {
       throw new Error(`config: sites.${name}.account is required (${META_VENUES.includes(name) ? "the numeric account id" : "the account the browser must be signed in as"})`);
     }
     if (META_VENUES.includes(name) && typeof account === "string" && account.trim() && !/^\d{1,32}$/u.test(account.trim())) {
-      throw new Error(`config: sites.${name}.account is the numeric ${name === "instagram" ? "Instagram user" : "Page"} id`);
+      throw new Error(`config: sites.${name}.account is the numeric ${name.startsWith("instagram") ? "Instagram user" : "Page"} id`);
     }
     const sc: SiteConfig = {
       enabled,
@@ -195,7 +197,7 @@ export function parseConfig(raw: unknown): Config {
   const wantsMeta = META_VENUES.some((v) => sites[v] !== undefined);
   if (raw["meta"] !== undefined || wantsMeta) {
     const mr = raw["meta"];
-    if (!isObj(mr)) throw new Error("config: meta is required for instagram/facebook, and is an object");
+    if (!isObj(mr)) throw new Error("config: meta is required for instagram/facebook (and their story venues), and is an object");
     unknownKeys(mr, META, "meta.");
     const ver = mr["graph_version"];
     if (typeof ver !== "string" || !/^v\d{1,3}\.\d{1,3}$/u.test(ver)) throw new Error('config: meta.graph_version is required and pinned, like "v24.0"');

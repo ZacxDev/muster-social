@@ -3,7 +3,7 @@
 // before anything opens a browser.
 
 import { codePointLength, findMentions, firstHiddenChar, xWeightedLength } from "./text.ts";
-import type { AdapterBase, OutboundTarget } from "./sites/types.ts";
+import type { AdapterBase, OutboundTarget, SiteLimits, TargetKind } from "./sites/types.ts";
 
 export interface DraftForRules {
   venue: string;
@@ -41,28 +41,10 @@ export function checkDraft(d: DraftForRules, adapter: AdapterBase | undefined,
   const kind = t.kind;
   const L = adapter.limits;
 
-  const hidden = firstHiddenChar(d.body);
-  if (hidden) out.push({ rule: "hidden-char", detail: `the body holds an invisible character ${hidden.codePoint} at offset ${hidden.index}` });
+  // A story venue publishes no text: its body's rules would refuse a draft
+  // for words nobody sees.
+  if (!L.bodyNotPublished) out.push(...textRules(d, L, cfg, kind));
 
-  if (!cfg.allowMentions) {
-    const m = findMentions(d.body);
-    if (m.length) out.push({ rule: "mention", detail: `the body would tag ${m.map((x) => "@" + x).join(", ")}; mentions are off for ${d.venue}` });
-  }
-
-  if (L.exactText && (d.body !== d.body.trim() || d.body.includes("\r"))) {
-    out.push({ rule: "exact-text", detail: `the body has leading or trailing whitespace or a carriage return; ${d.venue} posts are matched by their exact text` });
-  }
-
-  const empty = d.body.trim() === "";
-  if (empty && !(L.emptyBodyWithMedia && d.media.length > 0)) {
-    out.push({ rule: "empty", detail: d.media.length ? `${d.venue} needs text beside media` : "the body is empty" });
-  }
-
-  const max = cfg.maxLength ?? L.maxLength[kind];
-  const len = L.lengthRule === "x-weighted" ? xWeightedLength(d.body) : codePointLength(d.body);
-  if (len > max) {
-    out.push({ rule: "length", detail: `the body is ${len} ${L.lengthRule === "x-weighted" ? "weighted characters (URLs count 23)" : "characters"}; ${d.venue} ${kind} allows ${max}` });
-  }
 
   const images = d.media.filter((m) => m.contentType.startsWith("image/"));
   const videos = d.media.filter((m) => m.contentType.startsWith("video/"));
@@ -85,10 +67,6 @@ export function checkDraft(d: DraftForRules, adapter: AdapterBase | undefined,
   if (L.minMedia !== undefined && d.media.length < L.minMedia) {
     out.push({ rule: "media-count", detail: `a ${d.venue} ${kind} needs at least ${L.minMedia} medium${L.minMedia === 1 ? "" : "s"}` });
   }
-  if (L.maxHashtags !== undefined) {
-    const tags = countHashtags(d.body);
-    if (tags > L.maxHashtags) out.push({ rule: "hashtags", detail: `the body has ${tags} hashtags; ${d.venue} allows ${L.maxHashtags}` });
-  }
   if (L.imageAspect) {
     const { min, max } = L.imageAspect;
     for (const m of images) {
@@ -102,6 +80,38 @@ export function checkDraft(d: DraftForRules, adapter: AdapterBase | undefined,
         out.push({ rule: "media-aspect", detail: `${m.ref} is ${m.width}x${m.height} (ratio ${r.toFixed(3)}); ${d.venue} takes ${min} to ${max}` });
       }
     }
+  }
+  return out;
+}
+
+/** The rules about a published body's text. */
+function textRules(d: DraftForRules, L: SiteLimits, cfg: SiteRuleConfig, kind: TargetKind): Violation[] {
+  const out: Violation[] = [];
+  const hidden = firstHiddenChar(d.body);
+  if (hidden) out.push({ rule: "hidden-char", detail: `the body holds an invisible character ${hidden.codePoint} at offset ${hidden.index}` });
+
+  if (!cfg.allowMentions) {
+    const m = findMentions(d.body);
+    if (m.length) out.push({ rule: "mention", detail: `the body would tag ${m.map((x) => "@" + x).join(", ")}; mentions are off for ${d.venue}` });
+  }
+
+  if (L.exactText && (d.body !== d.body.trim() || d.body.includes("\r"))) {
+    out.push({ rule: "exact-text", detail: `the body has leading or trailing whitespace or a carriage return; ${d.venue} posts are matched by their exact text` });
+  }
+
+  const empty = d.body.trim() === "";
+  if (empty && !(L.emptyBodyWithMedia && d.media.length > 0)) {
+    out.push({ rule: "empty", detail: d.media.length ? `${d.venue} needs text beside media` : "the body is empty" });
+  }
+
+  const max = cfg.maxLength ?? L.maxLength[kind];
+  const len = L.lengthRule === "x-weighted" ? xWeightedLength(d.body) : codePointLength(d.body);
+  if (len > max) {
+    out.push({ rule: "length", detail: `the body is ${len} ${L.lengthRule === "x-weighted" ? "weighted characters (URLs count 23)" : "characters"}; ${d.venue} ${kind} allows ${max}` });
+  }
+  if (L.maxHashtags !== undefined) {
+    const tags = countHashtags(d.body);
+    if (tags > L.maxHashtags) out.push({ rule: "hashtags", detail: `the body has ${tags} hashtags; ${d.venue} allows ${L.maxHashtags}` });
   }
   return out;
 }

@@ -11,6 +11,14 @@
 // (video_reels start, rupload of the hosted URL, finish). Images and a video
 // never share a post, and a post carries at most one video.
 //
+// A STORY VENUE (instagram_story, facebook_story) publishes a draft's one
+// medium as a story on the same account, with no feed post, through the same
+// story calls meta.share_to_story uses (shareStory) — but behind the POST's
+// gate: it is the draft's primary post. Its body is never sent (Meta's story
+// calls take no text), so a story cannot be matched to its draft afterwards:
+// an unknown story outcome is never adopted (findStory), only resolved by the
+// owner.
+//
 // After that call only `posted` (read back) or `unknown` exist. An unknown
 // outcome is settled later by adoption: the account's own posts since the
 // start of the day are listed, and the one post whose text hashes to the
@@ -24,12 +32,18 @@ import { readFileSync, statSync } from "node:fs";
 import { sha256Hex } from "../media.ts";
 import type { MetaConfig, SecretRef } from "../config.ts";
 import {
-  refused,
+  isStoryVenue, refused,
   type AccountCheck, type ApiAdapter, type ApiMedia, type ApiPostContext, type ApiStoryContext, type FindResult, type OutboundTarget,
   type PostOutcome, type SiteLimits, type StoryOutcome, type TargetKind,
 } from "./types.ts";
 
 export type MetaVenue = "instagram" | "facebook";
+export type MetaStoryVenue = "instagram_story" | "facebook_story";
+
+/** The network (account, token scopes) a venue publishes on. */
+export function networkOf(v: MetaVenue | MetaStoryVenue): MetaVenue {
+  return v === "instagram" || v === "instagram_story" ? "instagram" : "facebook";
+}
 
 /** The scopes each venue's calls need (Meta's reference for each edge).
  * pages_read_engagement is required by Meta to create Instagram containers,
@@ -75,6 +89,25 @@ export const INSTAGRAM_LIMITS: SiteLimits = Object.freeze({
   imageAspect: { min: 4 / 5, max: 1.91 },
 }) as SiteLimits;
 
+/** A story venue: exactly one medium (an image, or an MP4 within a Reel's
+ * cap), a body that is not published. Meta takes a story of any aspect ratio
+ * (9:16 shows full screen); none is refused here. */
+function storyLimits(imageTypes: readonly string[], maxImageBytes: number): SiteLimits {
+  return Object.freeze({
+    maxLength: { post: 100_000, reply: 0 }, // not published: muster's own body cap applies
+    lengthRule: "code-points",
+    mediaTypes: { post: [...imageTypes, "video/mp4"], reply: [] },
+    maxImages: { post: 1, reply: 0 },
+    maxVideos: { post: 1, reply: 0 },
+    mixMedia: false,
+    emptyBodyWithMedia: true,
+    maxImageBytes,
+    maxVideoBytes: MAX_REEL_BYTES,
+    minMedia: 1,
+    bodyNotPublished: true,
+  }) as SiteLimits;
+}
+
 export const FACEBOOK_LIMITS: SiteLimits = Object.freeze({
   maxLength: { post: 63_206, reply: 0 },
   lengthRule: "code-points",
@@ -87,6 +120,11 @@ export const FACEBOOK_LIMITS: SiteLimits = Object.freeze({
   maxImageBytes: 10 * 1024 * 1024,
   maxVideoBytes: MAX_REEL_BYTES,
 }) as SiteLimits;
+
+// Instagram's API takes a JPEG image (as for its posts); a Facebook photo story
+// is made from an unpublished /photos photo, which takes a JPEG or a PNG.
+export const INSTAGRAM_STORY_LIMITS: SiteLimits = storyLimits(["image/jpeg"], 8 * 1024 * 1024);
+export const FACEBOOK_STORY_LIMITS: SiteLimits = storyLimits(["image/jpeg", "image/png"], 10 * 1024 * 1024);
 
 export interface MetaTiming {
   requestTimeoutMs: number;
@@ -365,7 +403,7 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-function parsePostOnly(venue: MetaVenue) {
+function parsePostOnly(venue: MetaVenue | MetaStoryVenue) {
   return (t: OutboundTarget): { ok: true; kind: TargetKind; ref: string } | { ok: false; detail: string } => {
     if (t.kind === "post" && (t.ref ?? "") === "") return { ok: true, kind: "post", ref: "" };
     return { ok: false, detail: `${venue} takes new posts only (target kind "post" with an empty ref)` };
@@ -492,15 +530,23 @@ async function readBack(g: Graph, d: MetaDeps, T: MetaTiming, venue: MetaVenue, 
   return { phase: "clicked", state: "unknown", detail: `${why}; not read back${id ? ` (the call returned id ${id})` : ""}: ${errors.slice(-3).join("; ")}` };
 }
 
+/** The token, and on Instagram the publishing quota: every Meta post and
+ * story-venue post runs these before anything is made. */
+async function accountReady(g: Graph, d: MetaDeps, venue: MetaVenue, account: string): Promise<PostOutcome | null> {
+  const acct = await checkAccount(g, venue, account, d.now());
+  if (!acct.ok) return refused("token", acct.detail);
+  if (venue === "instagram") {
+    const lim = await publishingLimit(g, account);
+    if (!lim.ok) return refused("publish_limit", lim.detail);
+  }
+  return null;
+}
+
 /** The checks every Meta post runs before anything is made: the token, then no
  * post with this exact text already today. */
 async function preflight(g: Graph, d: MetaDeps, venue: MetaVenue, ctx: ApiPostContext): Promise<PostOutcome | null> {
-  const acct = await checkAccount(g, venue, ctx.account, d.now());
-  if (!acct.ok) return refused("token", acct.detail);
-  if (venue === "instagram") {
-    const lim = await publishingLimit(g, ctx.account);
-    if (!lim.ok) return refused("publish_limit", lim.detail);
-  }
+  const ready = await accountReady(g, d, venue, ctx.account);
+  if (ready) return ready;
   const since = startOfUtcDay(d.now());
   const dup = await findPost(g, venue, ctx.account, ctx.bodySha256, since);
   if (dup.state === "found") return refused("duplicate_present", `an identical ${venue} post is already up today (${dup.ref}); not posted twice`);
@@ -776,16 +822,65 @@ async function shareStory(g: Graph, d: MetaDeps, T: MetaTiming, venue: MetaVenue
 }
 
 /** A posted outcome of a post with media gets its story source when stories
- * are on: the post's first hosted image, or its video. */
-function withStory(d: MetaDeps, out: PostOutcome, urls: string[], reel: boolean): PostOutcome {
+ * are on: the post's first hosted image, or its video. Never on a story
+ * venue: its post IS a story (no story of a story). */
+function withStory(d: MetaDeps, venue: MetaVenue | MetaStoryVenue, out: PostOutcome, urls: string[], reel: boolean): PostOutcome {
   const url = urls[0];
-  if (!d.cfg.share_to_story || out.phase !== "clicked" || out.state !== "posted" || !url) return out;
+  if (!d.cfg.share_to_story || isStoryVenue(venue) || out.phase !== "clicked" || out.state !== "posted" || !url) return out;
   return { ...out, story: { kind: reel ? "video" : "image", url } };
 }
 
-export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
+/** A story venue's draft: its one medium, hosted and hash-checked like a
+ * post's, published as a story by shareStory THROUGH THE POST'S GATE (the
+ * journal's `open` record, the lease check). The body is not read here: it is
+ * never sent. Before the gate a failure refuses the draft (nothing was
+ * published); after it only `posted` (the call answered with the story's id)
+ * or `unknown` exist. */
+async function postStory(g: Graph, d: MetaDeps, T: MetaTiming, venue: MetaStoryVenue, ctx: ApiPostContext): Promise<PostOutcome> {
+  const net = networkOf(venue);
+  if (ctx.media.length !== 1) {
+    return refused("media_count", `${ctx.media.length} media; a ${venue} post is exactly one image or one video`);
+  }
+  const ready = await accountReady(g, d, net, ctx.account);
+  if (ready) return ready;
+  const urls = await hostAll(g, ctx);
+  if (!Array.isArray(urls)) return urls;
+  const kind = (ctx.media[0] as ApiMedia).contentType === "video/mp4" ? "video" : "image";
+  const out = await shareStory(g, d, T, net, {
+    account: ctx.account, source: { kind, url: urls[0] as string }, submit: ctx.submit, keepAlive: ctx.keepAlive, log: ctx.log,
+  });
+  if (out.state !== "posted") {
+    if (out.state === "failed") return refused("container_error", `${venue}: ${out.detail}`);
+    return { phase: "clicked", state: "unknown", detail: `${venue}: ${out.detail}; a story carries no text to match it by, so it is never adopted: resolve it by hand` };
+  }
+  return withStory(d, venue, { phase: "clicked", state: "posted", ref: out.ref, detail: `${net} story ${out.ref} (text not published)` }, urls, kind === "video");
+}
+
+/** A story cannot be found again: Meta's story calls take no text, so nothing
+ * ties a listed story to a draft (GET /{ig-user}/stories lists the account's
+ * live stories, but by Meta's own media URL, never ours). Never "found". */
+function findStory(venue: MetaStoryVenue): FindResult {
+  return { state: "unsure", detail: `a ${venue} post carries no text, so it cannot be matched to its draft; resolve it with \`muster-social resolve\`` };
+}
+
+export function makeMetaAdapter(venue: MetaVenue | MetaStoryVenue, deps: MetaDeps): ApiAdapter {
   const g = new Graph(deps);
   const T = deps.timing ?? DEFAULT_META_TIMING;
+  if (venue === "instagram_story" || venue === "facebook_story") {
+    const net = networkOf(venue);
+    return {
+      kind: "api",
+      venue,
+      limits: net === "instagram" ? INSTAGRAM_STORY_LIMITS : FACEBOOK_STORY_LIMITS,
+      parseTarget: parsePostOnly(venue),
+      checkAccount: (account) => checkAccount(g, net, account, deps.now()),
+      findPost: async () => findStory(venue),
+      // The same capability as a post venue's; withStory is the one place that
+      // decides no story venue ever asks for it (no story of a story).
+      shareStory: (sc) => shareStory(g, deps, T, net, sc),
+      post: (ctx) => postStory(g, deps, T, venue, ctx),
+    };
+  }
   const ig = venue === "instagram";
   return {
     kind: "api",
@@ -816,7 +911,7 @@ export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
         const gateAt = deps.now();
         const r = await ctx.submit(() => g.call("POST", `/${ctx.account}/video_reels`, params));
         // Our start made this video: read it back by its id either way.
-        return withStory(deps, await readBackFacebookReel(g, deps, T, ctx, video, gateAt,
+        return withStory(deps, venue, await readBackFacebookReel(g, deps, T, ctx, video, gateAt,
           r.ok ? "video_reels finish answered" : `video_reels finish failed or its answer was lost (${errText(r.error)})`), urls, reel);
       }
 
@@ -837,9 +932,9 @@ export function makeMetaAdapter(venue: MetaVenue, deps: MetaDeps): ApiAdapter {
       const r = await ctx.submit(call); // the journal's open record is written inside, before the call
       if (r.ok) {
         const id = String(r.value["id"] ?? "") || null;
-        return withStory(deps, await readBack(g, deps, T, venue, ctx, id, gateAt, `${ig ? "media_publish" : "/feed"} answered`), urls, reel);
+        return withStory(deps, venue, await readBack(g, deps, T, venue, ctx, id, gateAt, `${ig ? "media_publish" : "/feed"} answered`), urls, reel);
       }
-      return withStory(deps, await readBack(g, deps, T, venue, ctx, null, gateAt, `${ig ? "media_publish" : "/feed"} failed or its answer was lost (${errText(r.error)})`), urls, reel);
+      return withStory(deps, venue, await readBack(g, deps, T, venue, ctx, null, gateAt, `${ig ? "media_publish" : "/feed"} failed or its answer was lost (${errText(r.error)})`), urls, reel);
     },
   };
 }

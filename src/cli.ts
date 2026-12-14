@@ -45,7 +45,7 @@ function adaptersFor(cfg: Config): Partial<Record<Venue, Adapter>> {
   if (cfg.sites.x?.enabled) out.x = makeXAdapter();
   if (cfg.sites.linkedin?.enabled) out.linkedin = makeLinkedinAdapter();
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-  for (const v of ["instagram", "facebook"] as const) {
+  for (const v of ["instagram", "facebook", "instagram_story", "facebook_story"] as const) {
     if (cfg.sites[v]?.enabled && cfg.meta) out[v] = makeMetaAdapter(v, { cfg: cfg.meta, now: Date.now, sleep });
   }
   return out;

@@ -20,7 +20,7 @@ import { startOfUtcDay } from "./sites/meta.ts";
 import type { SiteConfig } from "./config.ts";
 
 export interface ResultSink {
-  result(draftId: number, r: { ok: boolean; external_ref?: string; detail?: string }): Promise<{ draft_id: number; status: string }>;
+  result(draftId: number, r: { ok: boolean; external_ref?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }>;
   /** Extend a claim's lease (muster's /renew). Optional: without it the lease is never extended. */
   renew?(draftId: number): Promise<unknown>;
 }

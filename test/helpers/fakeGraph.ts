@@ -62,6 +62,9 @@ export interface Story {
   at: number;
   /** story_open records in the journal when this story was published. */
   storyOpensAtPublish: number | null;
+  /** `open` records in the journal when this story was published (a story
+   * venue's story goes through the post's gate). */
+  opensAtPublish: number | null;
 }
 
 export interface Published {
@@ -75,6 +78,8 @@ export interface Published {
   journalOpenAtPublish: boolean | null;
 }
 
+// A hosted file is named by its path: like any static file server, a query
+// string on its URL is ignored (the stripping below, at each lookup).
 export class FakeGraph {
   server!: Server;
   url = "";
@@ -209,14 +214,14 @@ export class FakeGraph {
     });
   }
 
-  private storyOpens(): number | null {
+  private storyOpens(t = "story_open"): number | null {
     if (!this.journalPath) return null;
     if (!existsSync(this.journalPath)) return 0;
-    return readFileSync(this.journalPath, "utf8").split("\n").filter((l) => l.includes('"t":"story_open"')).length;
+    return readFileSync(this.journalPath, "utf8").split("\n").filter((l) => l.includes(`"t":"${t}"`)).length;
   }
 
   private addStory(venue: "instagram" | "facebook", kind: "image" | "video", url: string): Story {
-    const st: Story = { id: venue === "instagram" ? this.nextId() : `${PAGE}_${this.nextId()}`, venue, kind, url, at: this.clock(), storyOpensAtPublish: this.storyOpens() };
+    const st: Story = { id: venue === "instagram" ? this.nextId() : `${PAGE}_${this.nextId()}`, venue, kind, url, at: this.clock(), storyOpensAtPublish: this.storyOpens(), opensAtPublish: this.storyOpens("open") };
     this.stories.push(st);
     return st;
   }
@@ -270,7 +275,7 @@ export class FakeGraph {
       }
       const v = this.videos.get(rup[2] as string);
       if (!v) return this.err(res, 400, "no such video");
-      if (!fileUrl || !this.hosted.has(fileUrl.replace(/^.*\/social\//u, ""))) return this.err(res, 400, "the file could not be fetched", 6000);
+      if (!fileUrl || !this.hosted.has(fileUrl.replace(/^.*\/social\//u, "").replace(/\?.*$/su, ""))) return this.err(res, 400, "the file could not be fetched", 6000);
       v.fileUrl = fileUrl;
       return this.send(res, 200, { success: true });
     }
@@ -313,7 +318,7 @@ export class FakeGraph {
         }
       } else if (form.get("media_type") === "REELS" || (form.get("media_type") === "STORIES" && form.has("video_url"))) {
         const v = form.get("video_url") ?? "";
-        if (!this.hosted.has(v.replace(/^.*\/social\//u, ""))) return this.err(res, 400, "the video could not be fetched");
+        if (!this.hosted.has(v.replace(/^.*\/social\//u, "").replace(/\?.*$/su, ""))) return this.err(res, 400, "the video could not be fetched");
       } else if (!form.get("image_url")) {
         return this.err(res, 400, "image_url is required");
       }
@@ -325,7 +330,7 @@ export class FakeGraph {
       if (form.get("media_type") === "STORIES" && form.has("caption")) return this.err(res, 400, "stories take no caption");
       const imageUrl = form.get("image_url") ?? form.get("video_url");
       if (imageUrl && form.get("image_url")) {
-        const name = imageUrl.replace(/^.*\/social\//u, "");
+        const name = imageUrl.replace(/^.*\/social\//u, "").replace(/\?.*$/su, "");
         if (!this.hosted.has(name)) return this.err(res, 400, "the image could not be fetched");
       }
       const caption = form.get("caption");
@@ -382,7 +387,7 @@ export class FakeGraph {
         return this.err(res, 500, "An unexpected error has occurred", 2);
       }
       const url = form.get("url") ?? "";
-      if (!this.hosted.has(url.replace(/^.*\/social\//u, ""))) return this.err(res, 400, "the image could not be fetched");
+      if (!this.hosted.has(url.replace(/^.*\/social\//u, "").replace(/\?.*$/su, ""))) return this.err(res, 400, "the image could not be fetched");
       const id = this.nextId();
       this.photos.set(id, { url, published: form.get("published") !== "false" });
       return this.send(res, 200, { id });
