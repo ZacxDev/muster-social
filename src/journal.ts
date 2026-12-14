@@ -31,6 +31,7 @@
 
 import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+import { isStoryVenue } from "./sites/types.ts";
 
 export type JournalRecord =
   | { t: "claimed"; draft_id: number; venue: string; target_kind: string; target_ref: string; body_sha256: string; at: number }
@@ -71,8 +72,13 @@ export function isUnresolved(s: DraftState): boolean {
 }
 
 /** The result to report to muster for a settled draft, or null when there is
- * none to report (still open/unknown, or a bare claim the caller still holds). */
-export function resultFor(s: DraftState): { ok: boolean; external_ref: string; detail: string } | null {
+ * none to report (still open/unknown, or a bare claim the caller still holds).
+ *
+ * A story venue's refusal also says `nothing_sent` (muster's assertion that
+ * nothing reached the venue, which lets the owner retry it): a refusal is
+ * written only when no `open` record exists, i.e. the publishing call was
+ * never made. An unknown outcome is never reported, so never carries it. */
+export function resultFor(s: DraftState): { ok: boolean; external_ref: string; detail: string; nothing_sent?: true } | null {
   switch (phaseOf(s)) {
     case "posted":
       return { ok: true, external_ref: s.outcome?.ref ?? "", detail: (s.outcome?.detail ?? "") + storyNote(s) };
@@ -81,7 +87,7 @@ export function resultFor(s: DraftState): { ok: boolean; external_ref: string; d
     case "resolved_not_posted":
       return { ok: false, external_ref: "", detail: "not posted: the owner confirmed the earlier attempt did not post" + (s.resolved?.note ? `: ${s.resolved.note}` : "") };
     case "refused":
-      return { ok: false, external_ref: "", detail: `not sent: ${s.refused?.detail ?? ""}` };
+      return { ok: false, external_ref: "", detail: `not sent: ${s.refused?.detail ?? ""}`, ...(isStoryVenue(s.venue) ? { nothing_sent: true as const } : {}) };
     default:
       return null;
   }

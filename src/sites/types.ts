@@ -1,9 +1,18 @@
 // The seam between the poster and a site: a small browser driver (real one in
 // src/browser/playwright.ts, fake one in the tests) and the per-site adapter.
 
-export type Venue = "x" | "linkedin" | "instagram" | "facebook";
+export type Venue = "x" | "linkedin" | "instagram" | "facebook" | "instagram_story" | "facebook_story";
 
-export const VENUES: readonly Venue[] = ["x", "linkedin", "instagram", "facebook"];
+export const VENUES: readonly Venue[] = ["x", "linkedin", "instagram", "facebook", "instagram_story", "facebook_story"];
+
+/** The story-only venues: a draft there is published as a story of its one
+ * medium on the same account as `instagram` / `facebook`, with no feed post,
+ * and its body is not published (Meta's story calls take no text). */
+export const STORY_VENUES: readonly Venue[] = ["instagram_story", "facebook_story"];
+
+export function isStoryVenue(v: string): boolean {
+  return (STORY_VENUES as readonly string[]).includes(v);
+}
 
 export function isVenue(v: string): v is Venue {
   return (VENUES as readonly string[]).includes(v);
@@ -92,6 +101,10 @@ export interface SiteLimits {
   maxHashtags?: number;
   /** Every image's width / height must lie in [min, max] (Instagram: 4:5 to 1.91:1). */
   imageAspect?: { min: number; max: number };
+  /** The body is NOT published (a story venue: Meta's story calls take no
+   * text), so the rules about its text (length, hashtags, mentions, hidden
+   * characters, exact text) do not apply. Default: published. */
+  bodyNotPublished?: boolean;
 }
 
 /** The single gate to the irreversible click. The poster builds it: it writes

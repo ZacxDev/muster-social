@@ -362,6 +362,7 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `sites.*.allow_mentions` | false | |
 | `sites.*.max_length` | site limit | |
 | `sites.<instagram\|facebook>.account` | required | the numeric Instagram user id, or the Page id |
+| `sites.<instagram_story\|facebook_story>.account` | required | the same numeric ids: a **story-only** venue on that account (see "Story-only venues"). Off unless configured |
 | `meta.graph_version` | required | the pinned Graph API version, e.g. `v24.0` |
 | `meta.graph_url` | `https://graph.facebook.com` | |
 | `meta.token_file` or `meta.token_env` | one required | the access token's file (mode 0600) or environment variable |
@@ -371,7 +372,7 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `meta.media_host.auth_file` or `.auth_env` | none | the header's value |
 | `meta.rupload_url` | `https://rupload.facebook.com` | where a Facebook Reel's video is uploaded from its hosted URL (the token is sent there) |
 | `meta.label_ai_generated` | false | mark every Instagram post (image, carousel, Reel) and every Facebook Reel as made with AI (Meta's `is_ai_generated`; on a carousel it is set on the carousel, as Meta does not take it on carousel items). Facebook photo and text posts are not labelled: Meta's `/photos` and `/feed` take no such field |
-| `meta.share_to_story` | false | after each Instagram and Facebook post or Reel is read back as posted, also publish a **story** of it on the same network: the post's first image, or its video (see "Sharing each post to a story"). A story never changes the post's result. Off: nothing about posting changes |
+| `meta.share_to_story` | false | after each Instagram and Facebook post or Reel is read back as posted, also publish a **story** of it on the same network: the post's first image, or its video (see "Sharing each post to a story"). A story never changes the post's result. Off: nothing about posting changes. Never applies to the story-only venues |
 
 ## Instagram and Facebook (Graph API)
 
@@ -512,6 +513,53 @@ Also untested live: whether Instagram takes the 4:5 feed images as stories as
 they are (nothing is cropped or resized here), and whether `is_ai_generated`
 applies to a story (it is not sent on one).
 
+### Story-only venues (`instagram_story`, `facebook_story`)
+
+A draft filed for the venue `instagram_story` or `facebook_story` is published
+as a **story only**, on the same account as `instagram` / `facebook`, with no
+feed post (e.g. a 9:16 WhatsApp Status image that should also be an Instagram
+and a Facebook story). Each venue is off unless it has its own `sites` entry:
+
+```json
+"sites": {
+  "instagram_story": { "enabled": true, "account": "<instagram user id>" },
+  "facebook_story":  { "enabled": true, "account": "<page id>" }
+}
+```
+
+They need the `meta` block and the same token scopes as `instagram` and
+`facebook`. A story venue paces, pauses and resolves on its own (an unknown
+story pauses `instagram_story`, not `instagram`).
+
+- **Exactly one medium**, target kind `post`: on `instagram_story` a JPEG or an
+  MP4; on `facebook_story` a JPEG, a PNG or an MP4 (video up to 100 MiB, as a
+  Reel). More, none, or another type is refused at the check. 9:16 shows full
+  screen; no aspect ratio is refused here. muster has no venue rules for these
+  names, so its generic ones apply when the draft is filed and its media
+  uploaded: at most 4 media, a video at most 16 MiB, images at most 5 MiB.
+- **The body is not published.** Meta's story calls take no text, so muster's
+  required body is sent nowhere (not as a caption, not in a URL). Its text
+  rules (length, hashtags, mentions, whitespace) do not apply. The result says
+  so: `instagram story <id> (text not published)`, `facebook story <id> (text
+  not published)`, with the story's id as `external_ref`.
+- **Publishing** is the story path of `meta.share_to_story` (the table above),
+  from the draft's own medium, hosted and hash-checked like a post's — but
+  behind the **post's** gate: the token check, Instagram's publishing quota,
+  then the journal's `open` record before the one publishing call
+  (`media_publish` of a `STORIES` container, `photo_stories`, or
+  `video_stories` finish), refused when under 30 s of the lease is left.
+  There is no duplicate check (a story has no text to find).
+- **Before** that call any failure refuses the draft with `nothing_sent: true`
+  (only the story venues send it yet). **After** it, an answer with the
+  story's id is `posted`; anything else is `unknown`: not reported, the venue
+  paused, never retried.
+- **An unknown story is never adopted.** `GET /{ig-user}/stories` lists the
+  live stories, but by Meta's own media URL, and a story carries no text, so
+  nothing ties one to a draft: rather than guess, it stays unknown until you
+  resolve it (`muster-social resolve <draft> --posted <id>|--not-posted`).
+- `meta.share_to_story` does not apply (no story of a story), and no AI label
+  is sent (as on any story).
+
 ### An unknown outcome is adopted, or stays unknown
 
 After the call, as for the browser sites, only `posted` or `unknown` exist. A
@@ -540,6 +588,8 @@ whitespace, or hold a carriage return.
 | media | 1 to 10 JPEG images, each at most 8 MiB, aspect ratio 4:5 to 1.91:1; or 1 MP4 (a Reel) up to 100 MiB | 0 to 10 JPEG or PNG images, each at most 10 MiB; or 1 MP4 (a Reel) up to 100 MiB |
 | text | not empty; no leading or trailing whitespace; no `\r` | same |
 | target | new posts only | new posts only |
+
+The story-only venues: see "Story-only venues" above.
 
 Images and a video never share a post. A Reel's duration and shape (3 to
 90 seconds, 9:16) are muster's rules, checked when the video is uploaded to the

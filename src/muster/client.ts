@@ -229,12 +229,14 @@ export class MusterClient {
     return c;
   }
 
-  async result(draftId: number, res: { ok: boolean; external_ref?: string; detail?: string }): Promise<{ draft_id: number; status: string }> {
+  async result(draftId: number, res: { ok: boolean; external_ref?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }> {
     const path = `/plugin/v1/drafts/${draftId}/result`;
     const body = {
       ok: res.ok,
       external_ref: (res.external_ref ?? "").slice(0, 200),
       detail: truncateBytes(res.detail ?? "", 4096),
+      // muster refuses nothing_sent with ok: true; only a failure may assert it
+      ...(res.nothing_sent && !res.ok ? { nothing_sent: true } : {}),
     };
     return this.idempotent(async () => {
       const r = await this.raw("POST", path, { json: body });

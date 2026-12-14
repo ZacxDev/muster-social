@@ -23,6 +23,8 @@ export interface ResultReceipt {
   ok: boolean;
   external_ref: string;
   detail: string;
+  /** Present only when the plugin asserted that nothing reached the venue. */
+  nothing_sent?: boolean;
 }
 
 export class FakeMuster {
@@ -188,6 +190,7 @@ export class FakeMuster {
       if (idm[2] === "result") {
         const b = JSON.parse(raw.toString() || "{}");
         if (typeof b.ok !== "boolean") return answer(400, { error: "ok is required" });
+        if (b.nothing_sent !== undefined && (b.nothing_sent !== true || b.ok)) return answer(400, { error: "nothing_sent is true, with ok false only" });
         if (!this.claimed.has(id)) return answer(404, { error: "no such draft claimed by this plugin" });
         const prev = this.results.get(id);
         this.resultCalls.push({ id, body: b });

@@ -22,7 +22,8 @@ test("the Graph API example is the container layout the README documents", () =>
   assert.equal(c.token_file, "/state/token");
   assert.equal(c.state_dir, "/state");
   assert.equal(c.media_root, "/state/media");
-  assert.deepEqual(Object.keys(c.sites).sort(), ["facebook", "instagram"]);
+  assert.deepEqual(Object.keys(c.sites).sort(), ["facebook", "facebook_story", "instagram", "instagram_story"]);
+  assert.deepEqual([c.sites.instagram_story?.enabled, c.sites.facebook_story?.enabled], [false, false], "the story venues are shown, and off");
   assert.deepEqual(c.meta?.token, { env: "META_GRAPH_TOKEN" });
   assert.equal(c.meta?.media_host.auth_header, "Authorization");
   assert.deepEqual(c.meta?.media_host.auth, { env: "MEDIA_HOST_AUTH" });

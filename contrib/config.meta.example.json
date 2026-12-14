@@ -7,7 +7,9 @@
   "check_interval_seconds": 30,
   "sites": {
     "instagram": { "enabled": true, "account": "17840000000000000", "min_gap_seconds": 3600, "allow_mentions": false },
-    "facebook": { "enabled": true, "account": "100000000000000", "min_gap_seconds": 3600, "allow_mentions": false }
+    "facebook": { "enabled": true, "account": "100000000000000", "min_gap_seconds": 3600, "allow_mentions": false },
+    "instagram_story": { "enabled": false, "account": "17840000000000000", "min_gap_seconds": 3600 },
+    "facebook_story": { "enabled": false, "account": "100000000000000", "min_gap_seconds": 3600 }
   },
   "meta": {
     "graph_version": "v24.0",
