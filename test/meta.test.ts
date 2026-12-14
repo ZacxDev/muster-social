@@ -48,12 +48,13 @@ afterEach(async () => {
   dir.done();
 });
 
-function metaCfg(o: { appToken?: boolean; aiLabel?: boolean } = {}): MetaConfig {
+function metaCfg(o: { appToken?: boolean; aiLabel?: boolean; story?: boolean } = {}): MetaConfig {
   return {
     graph_version: VERSION,
     graph_url: g.url,
     rupload_url: g.url,
     ...(o.aiLabel ? { label_ai_generated: true } : {}),
+    ...(o.story ? { share_to_story: true } : {}),
     token: { file: join(dir.dir, "secrets", "token") },
     ...(o.appToken ? { app_token: { file: join(dir.dir, "secrets", "app") } } : {}),
     media_host: {
@@ -75,9 +76,9 @@ interface World {
 
 const journalPath = () => join(dir.dir, "state", "journal.jsonl");
 
-function world(o: { journal?: Journal; timing?: Partial<MetaTiming>; noRenew?: boolean; instagram?: ApiAdapter; appToken?: boolean; aiLabel?: boolean } = {}): World {
+function world(o: { journal?: Journal; timing?: Partial<MetaTiming>; noRenew?: boolean; instagram?: ApiAdapter; appToken?: boolean; aiLabel?: boolean; story?: boolean } = {}): World {
   const timing = { ...FAST_META, ...o.timing };
-  const deps = { cfg: metaCfg({ appToken: !!o.appToken, aiLabel: !!o.aiLabel }), now: () => clock.t, sleep: async (ms: number) => { clock.t += ms; }, timing };
+  const deps = { cfg: metaCfg({ appToken: !!o.appToken, aiLabel: !!o.aiLabel, story: !!o.story }), now: () => clock.t, sleep: async (ms: number) => { clock.t += ms; }, timing };
   const adapters = {
     instagram: o.instagram ?? makeMetaAdapter("instagram", deps),
     facebook: makeMetaAdapter("facebook", deps),
@@ -868,4 +869,244 @@ test("config: meta.rupload_url and meta.label_ai_generated", () => {
   assert.equal(c2.meta?.label_ai_generated, true);
   assert.throws(() => parseConfig({ ...base, meta: { ...base.meta, rupload_url: "http://rupload.example.com" } }), /must be https/u);
   assert.throws(() => parseConfig({ ...base, meta: { ...base.meta, label_ai_generated: "yes" } }), /label_ai_generated/u);
+});
+
+// --- share every post to a story (meta.share_to_story) ----------------------
+
+/** The journal's records for one draft, in order (their `t`). */
+const recordsOf = (id: number) => readFileSyncSafe(journalPath()).split("\n").filter(Boolean)
+  .map((l) => JSON.parse(l) as { t: string; draft_id: number; story_wanted?: boolean; state?: string })
+  .filter((r) => r.draft_id === id);
+
+/** Index in g.requests of the first request matching. */
+const reqIndex = (pred: (r: FakeGraph["requests"][number]) => boolean) => g.requests.findIndex(pred);
+const isPost = (suffix: string) => (r: FakeGraph["requests"][number]) => r.method === "POST" && r.path === `/${VERSION}${suffix}`;
+const storyCalls = () => g.requests.filter((r) => r.method === "POST" && (/\/(photo_stories|video_stories)$/u.test(r.path)
+  || new URLSearchParams(r.body).get("media_type") === "STORIES"));
+const hostedUrl = (sha: string, ext: string) => `${g.url}/social/${sha}.${ext}`;
+
+test("stories off (the default): no story call on either venue, no story record, results exactly as before", async () => {
+  const w = world();
+  const media = covers(2);
+  assert.equal((await w.poster.handle(claim(90, "Off carousel", "instagram", media))).action, "posted");
+  assert.equal((await w.poster.handle(claim(91, "Off reel", "instagram", reelMedia(30)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(92, "Off FB photos", "facebook", covers(2, 31)))).action, "posted");
+  assert.equal((await w.poster.handle(claim(93, "Off FB reel", "facebook", reelMedia(32)))).action, "posted");
+  assert.equal(g.publishCount(), 4, "positive control: four posts went out");
+  assert.deepEqual(storyCalls().map((r) => r.path), []);
+  assert.deepEqual(g.stories, []);
+  assert.equal(w.adapters.instagram.sharesStories, undefined);
+  const recs = readFileSyncSafe(journalPath());
+  assert.equal(recs.includes("story"), false, "no story_open, story_outcome or story_wanted in the journal");
+  const ig = g.posts[0];
+  assert.deepEqual(m.results.get(90), { ok: true, external_ref: ig?.permalink, detail: `instagram post ${ig?.id} read back` });
+  const fb = g.posts[2];
+  assert.deepEqual(m.results.get(92), { ok: true, external_ref: fb?.permalink, detail: `facebook post ${fb?.id} read back` });
+});
+
+test("instagram carousel + stories: after the post is journaled, ONE STORIES container of the FIRST image, polled, published behind story_open", async () => {
+  const w = world({ story: true });
+  const media = covers(3, 40);
+  const out = await w.poster.handle(claim(94, "Carousel to story", "instagram", media));
+  assert.equal(out.action, "posted");
+  assert.equal(g.publishCount("instagram"), 1, "one feed post");
+  assert.equal(g.stories.length, 1, "one story");
+  const st = g.stories[0];
+  assert.deepEqual([st?.venue, st?.kind, st?.url], ["instagram", "image", hostedUrl(media[0]?.sha256 ?? "", "jpg")], "the first image, from the post's own hosted URL");
+  assert.notEqual(media[0]?.sha256, media[1]?.sha256);
+  const form = g.containerForms.find((f) => f["media_type"] === "STORIES") ?? {};
+  assert.deepEqual(form, { media_type: "STORIES", image_url: hostedUrl(media[0]?.sha256 ?? "", "jpg") }, "no caption, no other field");
+  // order: the feed post's media_publish, then the story's container, then its media_publish
+  const postPublish = reqIndex(isPost(`/${IG}/media_publish`));
+  const storyContainer = reqIndex((r) => isPost(`/${IG}/media`)(r) && new URLSearchParams(r.body).get("media_type") === "STORIES");
+  assert.ok(postPublish >= 0 && storyContainer > postPublish, "the story is made only after the post is published");
+  const storyId = [...g.containers.values()].find((c) => c.mediaType === "STORIES")?.id ?? "";
+  assert.ok(g.requests.slice(storyContainer).some((r) => r.method === "GET" && r.path === `/${VERSION}/${storyId}`), "the story container was polled");
+  assert.equal(st?.storyOpensAtPublish, 1, "story_open was on disk before the story's publish call");
+  assert.deepEqual(recordsOf(94).map((r) => r.t), ["claimed", "open", "outcome", "story_open", "story_outcome", "reported"]);
+  assert.equal(recordsOf(94)[2]?.story_wanted, true);
+  const post = g.posts[0];
+  assert.deepEqual(m.results.get(94), { ok: true, external_ref: post?.permalink, detail: `instagram post ${post?.id} read back; story ${st?.id}` });
+});
+
+test("instagram reel + stories: a STORIES container of the same video (video_url), polled to FINISHED, then published", async () => {
+  const w = world({ story: true });
+  const media = reelMedia(41);
+  g.containerScripts = [["IN_PROGRESS", "FINISHED"], ["IN_PROGRESS", "IN_PROGRESS", "FINISHED"]];
+  assert.equal((await w.poster.handle(claim(95, "Reel to story", "instagram", media))).action, "posted");
+  const st = g.stories[0];
+  assert.deepEqual([g.stories.length, st?.kind, st?.url], [1, "video", hostedUrl(media[0]?.sha256 ?? "", "mp4")]);
+  const form = g.containerForms.find((f) => f["media_type"] === "STORIES") ?? {};
+  assert.deepEqual(form, { media_type: "STORIES", video_url: hostedUrl(media[0]?.sha256 ?? "", "mp4") });
+  const c = [...g.containers.values()].find((x) => x.mediaType === "STORIES");
+  assert.equal(c?.polls, 3, "polled through IN_PROGRESS to FINISHED");
+  assert.equal(st?.storyOpensAtPublish, 1);
+  assert.equal(m.results.get(95)?.detail, `instagram post ${g.posts[0]?.id} read back; story ${st?.id}`);
+});
+
+test("facebook photo post + stories: an unpublished photo of the FIRST image, then photo_stories with its photo_id, after /feed", async () => {
+  const w = world({ story: true });
+  const media = covers(2, 42);
+  assert.equal((await w.poster.handle(claim(96, "FB photos to story", "facebook", media))).action, "posted");
+  assert.equal(g.publishCount("facebook"), 1);
+  const st = g.stories[0];
+  assert.deepEqual([g.stories.length, st?.venue, st?.kind, st?.url], [1, "facebook", "image", hostedUrl(media[0]?.sha256 ?? "", "jpg")]);
+  const feed = reqIndex(isPost(`/${PAGE}/feed`));
+  const photoForms = graphForms(`/${PAGE}/photos`);
+  assert.equal(photoForms.length, 3, "two for the post, one for the story");
+  assert.deepEqual(photoForms[2], { url: hostedUrl(media[0]?.sha256 ?? "", "jpg"), published: "false" });
+  const firstPhoto = reqIndex(isPost(`/${PAGE}/photos`));
+  const lastPhoto = g.requests.map((r, i) => (isPost(`/${PAGE}/photos`)(r) ? i : -1)).filter((i) => i >= 0).at(-1) ?? -1;
+  assert.ok(firstPhoto < feed && lastPhoto > feed, "the story's photo is uploaded after /feed");
+  const ps = graphForms(`/${PAGE}/photo_stories`);
+  const storyPhotoId = [...g.photos.keys()].at(-1);
+  assert.deepEqual(ps, [{ photo_id: storyPhotoId }]);
+  assert.equal(st?.storyOpensAtPublish, 1);
+  assert.equal(m.results.get(96)?.detail, `facebook post ${g.posts[0]?.id} read back; story ${st?.id}`);
+});
+
+test("facebook reel + stories: video_stories start, rupload of the reel's hosted URL, upload complete, then finish", async () => {
+  const w = world({ story: true });
+  const media = reelMedia(43);
+  assert.equal((await w.poster.handle(claim(97, "FB reel to story", "facebook", media))).action, "posted");
+  const st = g.stories[0];
+  assert.deepEqual([g.stories.length, st?.venue, st?.kind, st?.url], [1, "facebook", "video", hostedUrl(media[0]?.sha256 ?? "", "mp4")]);
+  const vs = graphForms(`/${PAGE}/video_stories`);
+  const storyVideo = [...g.videos.values()].find((v) => v.story);
+  assert.deepEqual(vs, [{ upload_phase: "start" }, { upload_phase: "finish", video_id: storyVideo?.id }]);
+  assert.equal(g.ruploads.length, 2, "the reel's upload and the story's");
+  assert.deepEqual([g.ruploads[1]?.path, g.ruploads[1]?.fileUrl, g.ruploads[1]?.auth], [`/video-upload/${VERSION}/${storyVideo?.id}`, hostedUrl(media[0]?.sha256 ?? "", "mp4"), `OAuth ${TOKEN}`]);
+  const reelFinish = g.requests.findIndex((r) => isPost(`/${PAGE}/video_reels`)(r) && new URLSearchParams(r.body).get("upload_phase") === "finish");
+  const storyStart = reqIndex(isPost(`/${PAGE}/video_stories`));
+  assert.ok(reelFinish >= 0 && storyStart > reelFinish, "the story starts after the reel is published");
+  const storyFinish = g.requests.findIndex((r, i) => i > storyStart && isPost(`/${PAGE}/video_stories`)(r));
+  assert.ok(g.requests.slice(storyStart, storyFinish).some((r) => r.method === "GET" && r.path === `/${VERSION}/${storyVideo?.id}`), "upload status polled before finish");
+  assert.equal(st?.storyOpensAtPublish, 1);
+  const v = [...g.videos.values()].find((x) => !x.story);
+  assert.equal(m.results.get(97)?.detail, `facebook reel ${v?.id} read back published; story ${st?.id}`);
+});
+
+test("a story failure never fails the post: the result is ok with the failure in its detail, the venue is not paused, nothing is retried", async () => {
+  // after its gate: the story call answers 500 (and echoes the token)
+  g.storyFail = 1;
+  g.echoTokenInErrors = true;
+  const w = world({ story: true });
+  const out = await w.poster.handle(claim(98, "Story call fails", "instagram", covers(1, 44)));
+  assert.equal(out.action, "posted");
+  const r = m.results.get(98);
+  assert.equal(r?.ok, true);
+  assert.equal(r?.external_ref, g.posts[0]?.permalink);
+  assert.match(r?.detail ?? "", /^instagram post \d+ read back; story outcome UNKNOWN \(not retried\): the story call failed or its answer was lost: POST \/\d+\/media_publish: 500 /u);
+  assert.ok((r?.detail ?? "").includes("[redacted]"), "positive control: the echoed token was seen and cut");
+  assert.deepEqual(secretsSeen(w), []);
+  assert.equal(phaseOf(w.journal.get(98) as never), "posted");
+  assert.equal(w.poster.readyToClaim().ready, true, "a story never pauses the venue");
+  assert.deepEqual([g.publishCount(), g.stories.length], [1, 0]);
+  assert.equal(g.requests.filter((x) => isPost(`/${IG}/media_publish`)(x)).length, 2, "the post's publish and ONE story publish, never retried");
+
+  // before its gate: the story container is in ERROR: FAILED, nothing published, no story_open
+  g.echoTokenInErrors = false;
+  g.containerScripts = [["FINISHED"], ["ERROR"]];
+  const out2 = await w.poster.handle(claim(99, "Story container errors", "instagram", covers(1, 45)));
+  assert.equal(out2.action, "posted");
+  assert.match(m.results.get(99)?.detail ?? "", /^instagram post \d+ read back; story FAILED: story container \d+ is ERROR: /u);
+  assert.equal(m.results.get(99)?.ok, true);
+  assert.deepEqual(recordsOf(99).map((x) => x.t), ["claimed", "open", "outcome", "story_outcome", "reported"]);
+  assert.equal(g.stories.length, 0);
+  assert.equal(g.publishCount(), 2);
+});
+
+test("never twice: the same draft again (a re-claim, or a fresh process from the journal) makes no second story", async () => {
+  // Invariant guard: handle() never re-runs a draft with an `open` record, so
+  // this pins that the story path inherits that, not a story-specific check.
+  const w = world({ story: true });
+  const media = covers(1, 46);
+  assert.equal((await w.poster.handle(claim(100, "Story once", "instagram", media))).action, "posted");
+  assert.equal(g.stories.length, 1);
+  const before = storyCalls().length;
+  assert.equal((await w.poster.handle(claim(100, "Story once", "instagram", media))).action, "already-attempted");
+  const w2 = world({ story: true, journal: new Journal(journalPath()) });
+  await w2.poster.reconcile();
+  assert.equal((await w2.poster.handle(claim(100, "Story once", "instagram", media))).action, "already-attempted");
+  assert.equal(g.stories.length, 1);
+  assert.equal(storyCalls().length, before, "no story call at all");
+  assert.equal(g.publishCount(), 1);
+});
+
+test("a crash between the post and its story: the restart reports the post ok and says no story was published; no story is made", async () => {
+  const body = "Posted, then the plugin died";
+  const p = g.addPost("instagram", body, T0 + 2000);
+  const j = new Journal(journalPath());
+  j.append({ t: "claimed", draft_id: 101, venue: "instagram", target_kind: "post", target_ref: "", body_sha256: sha256Hex(body), at: T0 });
+  j.append({ t: "open", draft_id: 101, venue: "instagram", at: T0 + 1000 });
+  j.append({ t: "outcome", draft_id: 101, state: "posted", ref: p.permalink, detail: `instagram post ${p.id} read back`, story_wanted: true, at: T0 + 3000 });
+  m.claimed.add(101);
+  const w = world({ story: true, journal: new Journal(journalPath()) });
+  await w.poster.reconcile();
+  assert.deepEqual(m.results.get(101), { ok: true, external_ref: p.permalink,
+    detail: `instagram post ${p.id} read back; story not published: the plugin stopped between the post and its story` });
+  // and a re-claim of it changes nothing
+  assert.equal((await w.poster.handle(claim(101, body, "instagram", covers(1, 47)))).action, "already-attempted");
+  assert.deepEqual(storyCalls().map((r) => r.path), []);
+  assert.equal(g.stories.length, 0);
+});
+
+test("a crash during the story call (story_open, no outcome): reported as an unknown story, never storied again", async () => {
+  const body = "Died during the story";
+  const p = g.addPost("facebook", body, T0 + 2000);
+  const j = new Journal(journalPath());
+  j.append({ t: "claimed", draft_id: 102, venue: "facebook", target_kind: "post", target_ref: "", body_sha256: sha256Hex(body), at: T0 });
+  j.append({ t: "open", draft_id: 102, venue: "facebook", at: T0 + 1000 });
+  j.append({ t: "outcome", draft_id: 102, state: "posted", ref: p.permalink, detail: `facebook post ${p.id} read back`, story_wanted: true, at: T0 + 3000 });
+  j.append({ t: "story_open", draft_id: 102, at: T0 + 4000 });
+  m.claimed.add(102);
+  const w = world({ story: true, journal: new Journal(journalPath()) });
+  await w.poster.reconcile();
+  assert.deepEqual(m.results.get(102), { ok: true, external_ref: p.permalink,
+    detail: `facebook post ${p.id} read back; story outcome UNKNOWN (not retried): the plugin stopped during the story call` });
+  assert.deepEqual(storyCalls().map((r) => r.path), []);
+});
+
+test("an unknown post adopted later gets no story, and its result says so", async () => {
+  g.publishDropAnswer = 1;
+  g.hideNewerFromListings = 100;
+  g.hideUntilMs = T0;
+  const w1 = world({ story: true });
+  assert.equal((await w1.poster.handle(claim(103, "Adopted, no story", "instagram", covers(1, 48)))).action, "unknown");
+  g.hideNewerFromListings = 0;
+  const w2 = world({ story: true, journal: new Journal(journalPath()) });
+  await w2.poster.reconcile();
+  assert.equal(m.results.get(103)?.ok, true);
+  assert.match(m.results.get(103)?.detail ?? "", /; story not published: the post was found only after an unknown outcome$/u);
+  assert.deepEqual(storyCalls().map((r) => r.path), []);
+});
+
+test("stories on: a Facebook text-only post has no medium and gets no story; its result is as before", async () => {
+  const w = world({ story: true });
+  assert.equal((await w.poster.handle(claim(104, "Just text", "facebook"))).action, "posted");
+  assert.deepEqual(storyCalls().map((r) => r.path), []);
+  assert.equal(m.results.get(104)?.detail, `facebook post ${g.posts[0]?.id} read back`);
+});
+
+test("config: meta.share_to_story is a boolean, default off", () => {
+  const base = {
+    server_url: "https://muster.example.com",
+    sites: { instagram: { account: IG } },
+    meta: { graph_version: "v24.0", token_env: "META_TOKEN", media_host: { put_url: "https://media.example.com/admin/social/{sha256}.{ext}", public_url: "https://media.example.com/social/{sha256}.{ext}" } },
+  };
+  assert.equal(parseConfig(base).meta?.share_to_story, undefined);
+  assert.equal(parseConfig({ ...base, meta: { ...base.meta, share_to_story: false } }).meta?.share_to_story, undefined);
+  assert.equal(parseConfig({ ...base, meta: { ...base.meta, share_to_story: true } }).meta?.share_to_story, true);
+  assert.throws(() => parseConfig({ ...base, meta: { ...base.meta, share_to_story: "yes" } }), /meta.share_to_story is true or false/u);
+});
+
+test("a story whose container is slow is not published once the claim's lease is nearly spent: the post's result goes first", async () => {
+  g.containerScripts = [["FINISHED"], [...Array.from({ length: 100 }, () => "IN_PROGRESS" as const), "FINISHED"]];
+  const w = world({ story: true, noRenew: true, timing: { pollTimeoutMs: 200_000 } });
+  const out = await w.poster.handle(claim(105, "Slow story", "instagram", covers(1, 49)));
+  assert.equal(out.action, "posted");
+  assert.equal(m.results.get(105)?.ok, true);
+  assert.match(m.results.get(105)?.detail ?? "", /; story FAILED: the claim's lease has \d+s left; the result goes first$/u);
+  assert.deepEqual(recordsOf(105).map((r) => r.t), ["claimed", "open", "outcome", "story_outcome", "reported"]);
+  assert.equal(g.stories.length, 0);
 });

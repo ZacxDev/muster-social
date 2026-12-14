@@ -11,6 +11,19 @@
 //   resolved -> the owner settled an open/unknown attempt by hand
 //   reported -> muster recorded our result
 //
+// An API venue that shares each post to a story (meta.share_to_story) adds,
+// AFTER a posted outcome and before the result is reported:
+//
+//   story_open    -> written and fsynced IMMEDIATELY BEFORE the story's
+//                    irreversible call
+//   story_outcome -> posted | failed (nothing published) | unknown
+//
+// The posted outcome then carries `story_wanted`. A story is made only in the
+// same run that posted, never on a later run: a draft with a `story_open` is
+// never storied again, and a posted outcome with `story_wanted` but no story
+// record (a crash between the two) is reported as "story not published". A
+// story never changes the draft's own result.
+//
 // A draft with an `open` record is never attempted again. An `open` with no
 // outcome (a crash between the record and the click, or during it) counts as
 // unknown: it may have posted. While a site has an unresolved attempt, nothing
@@ -23,9 +36,11 @@ export type JournalRecord =
   | { t: "claimed"; draft_id: number; venue: string; target_kind: string; target_ref: string; body_sha256: string; at: number }
   | { t: "refused"; draft_id: number; code: string; detail: string; at: number }
   | { t: "open"; draft_id: number; venue: string; at: number }
-  | { t: "outcome"; draft_id: number; state: "posted" | "unknown"; ref?: string; detail: string; at: number; adopted?: boolean }
+  | { t: "outcome"; draft_id: number; state: "posted" | "unknown"; ref?: string; detail: string; at: number; adopted?: boolean; story_wanted?: boolean }
   | { t: "resolved"; draft_id: number; as: "posted" | "not_posted"; ref?: string; note?: string; at: number }
-  | { t: "reported"; draft_id: number; ok: boolean; status: string; at: number };
+  | { t: "reported"; draft_id: number; ok: boolean; status: string; at: number }
+  | { t: "story_open"; draft_id: number; at: number }
+  | { t: "story_outcome"; draft_id: number; state: "posted" | "failed" | "unknown"; ref?: string; detail: string; at: number };
 
 export type Phase = "claimed" | "refused" | "open" | "unknown" | "posted" | "resolved_posted" | "resolved_not_posted";
 
@@ -38,6 +53,8 @@ export interface DraftState {
   outcome?: Extract<JournalRecord, { t: "outcome" }>;
   resolved?: Extract<JournalRecord, { t: "resolved" }>;
   reported?: Extract<JournalRecord, { t: "reported" }>;
+  storyOpen?: Extract<JournalRecord, { t: "story_open" }>;
+  storyOutcome?: Extract<JournalRecord, { t: "story_outcome" }>;
 }
 
 export function phaseOf(s: DraftState): Phase {
@@ -58,7 +75,7 @@ export function isUnresolved(s: DraftState): boolean {
 export function resultFor(s: DraftState): { ok: boolean; external_ref: string; detail: string } | null {
   switch (phaseOf(s)) {
     case "posted":
-      return { ok: true, external_ref: s.outcome?.ref ?? "", detail: s.outcome?.detail ?? "" };
+      return { ok: true, external_ref: s.outcome?.ref ?? "", detail: (s.outcome?.detail ?? "") + storyNote(s) };
     case "resolved_posted":
       return { ok: true, external_ref: s.resolved?.ref ?? "", detail: "the owner confirmed it was posted" + (s.resolved?.note ? `: ${s.resolved.note}` : "") };
     case "resolved_not_posted":
@@ -68,6 +85,22 @@ export function resultFor(s: DraftState): { ok: boolean; external_ref: string; d
     default:
       return null;
   }
+}
+
+/** What became of a posted draft's story, for its result detail ("" when no
+ * story was wanted). It never changes the result's `ok`. */
+export function storyNote(s: DraftState): string {
+  const o = s.storyOutcome;
+  if (o?.state === "posted") return `; story ${o.ref ?? ""}`.trimEnd();
+  if (o?.state === "failed") return `; story FAILED: ${o.detail}`;
+  if (o?.state === "unknown") return `; story outcome UNKNOWN (not retried): ${o.detail}`;
+  if (s.storyOpen) return "; story outcome UNKNOWN (not retried): the plugin stopped during the story call";
+  if (s.outcome?.story_wanted) {
+    return s.outcome.adopted
+      ? "; story not published: the post was found only after an unknown outcome"
+      : "; story not published: the plugin stopped between the post and its story";
+  }
+  return "";
 }
 
 export class JournalCorrupt extends Error {}
@@ -133,6 +166,8 @@ export class Journal {
       case "outcome": s.outcome = r; break;
       case "resolved": s.resolved = r; break;
       case "reported": s.reported = r; break;
+      case "story_open": s.storyOpen = r; break;
+      case "story_outcome": s.storyOutcome = r; break;
       default: throw new JournalCorrupt(`unknown journal record ${JSON.stringify(r)}`);
     }
   }

@@ -12,7 +12,8 @@ import { checkDraft, describe } from "./rules.ts";
 import { MusterError, type Claim } from "./muster/client.ts";
 import {
   ForbiddenTarget, isApiAdapter,
-  type ActionGuard, type Adapter, type ApiAdapter, type ApiSubmitGate, type BrowserDriver, type LocalMedia, type PostOutcome, type SiteAdapter, type Venue,
+  type ActionGuard, type Adapter, type ApiAdapter, type ApiSubmitGate, type BrowserDriver, type LocalMedia, type PostOutcome, type SiteAdapter,
+  type StoryOutcome, type StorySource, type Venue,
 } from "./sites/types.ts";
 import { isVenue } from "./sites/types.ts";
 import { startOfUtcDay } from "./sites/meta.ts";
@@ -260,7 +261,7 @@ export class Poster {
    * (uploads, containers) runs. */
   private async postApi(id: number, bodySha256: string, claimedAt: number, adapter: ApiAdapter, site: SiteConfig, body: string,
     parsed: { kind: "post" | "reply"; ref: string }, resolved: { ref: string; bytes: Uint8Array; contentType: string; size: number; sha256: string }[],
-  ): Promise<{ armed: boolean; outcome: PostOutcome | null; thrown: unknown }> {
+  ): Promise<SettleInput> {
     const J = this.d.journal;
     let armed = false;
     let gateUsed = false;
@@ -302,10 +303,60 @@ export class Poster {
     } catch (e) {
       thrown = e;
     }
+    // A story (meta.share_to_story) is run by settle, AFTER the post's posted
+    // outcome is journaled: it can never turn the post into anything else.
+    const source = armed && outcome?.phase === "clicked" && outcome.state === "posted" ? outcome.story : undefined;
+    if (source && adapter.shareStory) {
+      const share = adapter.shareStory.bind(adapter);
+      const story = () => this.runStory(id, adapter.venue, site.account, source, share, keepAlive, () => leaseUntil);
+      return { armed, outcome, thrown, story };
+    }
     return { armed, outcome, thrown };
   }
 
-  private async settle(id: number, venue: string, r: { armed: boolean; outcome: PostOutcome | null; thrown: unknown },
+  /** One posted draft's story, through its own journaled gate: `story_open`
+   * is fsynced before the irreversible call, and a draft that ever had one is
+   * never storied again. Whatever happens, the outcome is journaled and the
+   * post's result is untouched. Never throws. */
+  private async runStory(id: number, venue: string, account: string, source: StorySource,
+    share: NonNullable<ApiAdapter["shareStory"]>, keepAlive: () => Promise<void>, leaseUntil: () => number): Promise<void> {
+    const J = this.d.journal;
+    let armed = false;
+    let gateUsed = false;
+    const gate: ApiSubmitGate = async (call) => {
+      if (gateUsed) throw new Error("the story gate opens once per draft");
+      gateUsed = true;
+      if (J.get(id)?.storyOpen) throw new Error("a story was already attempted for this draft");
+      // The result is reported after the story: never call so late that the claim may lapse first.
+      const left = leaseUntil() - this.d.now();
+      if (left < this.leaseMarginMs) {
+        throw new LeaseTooShort(`the claim's lease has ${Math.round(left / 1000)}s left; the result goes first`);
+      }
+      J.append({ t: "story_open", draft_id: id, at: this.d.now() }); // fsynced before the call
+      armed = true;
+      try {
+        return { ok: true, value: await call() };
+      } catch (error) {
+        return { ok: false, error };
+      }
+    };
+    let out: StoryOutcome;
+    try {
+      out = await share({ account, source, submit: gate, keepAlive, log: (m) => this.d.log(`draft ${id}: story: ${m}`) });
+      if (!armed && out.state !== "failed") out = { state: "failed", detail: "the adapter reported a story the gate never made" };
+      if (armed && out.state === "failed") out = { state: "unknown", detail: out.detail };
+    } catch (e) {
+      out = armed ? { state: "unknown", detail: `error after the story call: ${errText(e)}` } : { state: "failed", detail: errText(e) };
+    }
+    try {
+      J.append({ t: "story_outcome", draft_id: id, state: out.state, ...(out.state === "posted" ? { ref: out.ref } : {}), detail: out.detail, at: this.d.now() });
+    } catch (e) {
+      this.d.log(`draft ${id}: the story outcome could not be journaled: ${errText(e)}`);
+    }
+    this.d.log(`draft ${id}: story on ${venue} ${out.state}${out.state === "posted" ? ` ${out.ref}` : `: ${out.detail}`}`);
+  }
+
+  private async settle(id: number, venue: string, r: SettleInput,
     refuse: (code: string, detail: string) => Promise<HandleOutcome>): Promise<HandleOutcome> {
     const J = this.d.journal;
     const { armed, outcome, thrown } = r;
@@ -314,8 +365,10 @@ export class Poster {
       const state = outcome?.phase === "clicked" ? outcome.state : "unknown";
       const detail = outcome ? outcome.detail : `error after the click: ${errText(thrown)}`;
       const ref = outcome?.phase === "clicked" ? outcome.ref : undefined;
-      J.append({ t: "outcome", draft_id: id, state, ...(ref ? { ref } : {}), detail, at: this.d.now() });
+      const storyWanted = state === "posted" && r.story !== undefined;
+      J.append({ t: "outcome", draft_id: id, state, ...(ref ? { ref } : {}), detail, ...(storyWanted ? { story_wanted: true } : {}), at: this.d.now() });
       if (state === "posted") {
+        if (storyWanted && r.story) await r.story();
         await this.report(J.get(id) as DraftState);
         this.d.log(`draft ${id}: posted ${ref ?? ""}`);
         return { action: "posted", ref: ref ?? "" };
@@ -379,7 +432,9 @@ export class Poster {
       const since = startOfUtcDay(s.open.at);
       const f = await adapter.findPost(site.account, sha, since);
       if (f.state === "found") {
-        this.d.journal.append({ t: "outcome", draft_id: s.draftId, state: "posted", ref: f.ref, adopted: true, detail: `adopted after an unknown outcome: ${f.detail}`, at: this.d.now() });
+        // An adopted post gets no story (its media are not at hand now); its result says so.
+        this.d.journal.append({ t: "outcome", draft_id: s.draftId, state: "posted", ref: f.ref, adopted: true, detail: `adopted after an unknown outcome: ${f.detail}`,
+          ...(adapter.sharesStories ? { story_wanted: true } : {}), at: this.d.now() });
         this.d.log(`draft ${s.draftId}: adopted ${f.ref} on ${venue}`);
       } else {
         this.d.log(`draft ${s.draftId}: still unknown on ${venue}: ${f.detail}`);
@@ -395,6 +450,14 @@ export class Poster {
     this.d.journal.append({ t: "resolved", draft_id: draftId, as, ...(ref ? { ref } : {}), ...(note ? { note } : {}), at: this.d.now() });
     await this.report(this.d.journal.get(draftId) as DraftState);
   }
+}
+
+interface SettleInput {
+  armed: boolean;
+  outcome: PostOutcome | null;
+  thrown: unknown;
+  /** Run after a posted outcome is journaled, before the result is reported. */
+  story?: () => Promise<void>;
 }
 
 function errText(e: unknown): string {

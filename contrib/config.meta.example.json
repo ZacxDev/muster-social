@@ -11,6 +11,7 @@
   },
   "meta": {
     "graph_version": "v24.0",
+    "share_to_story": false,
     "token_env": "META_GRAPH_TOKEN",
     "media_host": {
       "put_url": "https://media.example.com/admin/social/{sha256}.{ext}",

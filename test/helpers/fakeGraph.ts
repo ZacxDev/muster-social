@@ -48,6 +48,20 @@ export interface ReelVideo {
   publishScript: string[];
   publishPolls: number;
   postId?: string;
+  /** Made by video_stories start (a story's video, never listed under /videos). */
+  story?: boolean;
+}
+
+/** A published story (Instagram STORIES container, Facebook photo or video story). */
+export interface Story {
+  id: string;
+  venue: "instagram" | "facebook";
+  kind: "image" | "video";
+  /** The hosted URL the story's medium was fetched from. */
+  url: string;
+  at: number;
+  /** story_open records in the journal when this story was published. */
+  storyOpensAtPublish: number | null;
 }
 
 export interface Published {
@@ -91,6 +105,10 @@ export class FakeGraph {
   /** Form params of every IG container created. */
   containerForms: Record<string, string>[] = [];
   defaultScript: Status[] = ["IN_PROGRESS", "FINISHED"];
+  stories: Story[] = [];
+  /** The story's publishing call (media_publish of a STORIES container,
+   * photo_stories, video_stories finish) answers 500 without publishing. */
+  storyFail = 0;
   /** Faults. */
   publishDropAnswer = 0; // publish, then destroy the socket (answer lost)
   publishFailBefore = 0; // answer 500 without publishing
@@ -191,6 +209,18 @@ export class FakeGraph {
     });
   }
 
+  private storyOpens(): number | null {
+    if (!this.journalPath) return null;
+    if (!existsSync(this.journalPath)) return 0;
+    return readFileSync(this.journalPath, "utf8").split("\n").filter((l) => l.includes('"t":"story_open"')).length;
+  }
+
+  private addStory(venue: "instagram" | "facebook", kind: "image" | "video", url: string): Story {
+    const st: Story = { id: venue === "instagram" ? this.nextId() : `${PAGE}_${this.nextId()}`, venue, kind, url, at: this.clock(), storyOpensAtPublish: this.storyOpens() };
+    this.stories.push(st);
+    return st;
+  }
+
   private status(c: Container): Status {
     if (c.published) return "PUBLISHED";
     const s = c.script[Math.min(c.polls, c.script.length - 1)] ?? "FINISHED";
@@ -281,7 +311,7 @@ export class FakeGraph {
           const c = this.containers.get(ch);
           if (!c || !c.carouselItem || this.status(c) !== "FINISHED") return this.err(res, 400, `child ${ch} is not a FINISHED carousel item`);
         }
-      } else if (form.get("media_type") === "REELS") {
+      } else if (form.get("media_type") === "REELS" || (form.get("media_type") === "STORIES" && form.has("video_url"))) {
         const v = form.get("video_url") ?? "";
         if (!this.hosted.has(v.replace(/^.*\/social\//u, ""))) return this.err(res, 400, "the video could not be fetched");
       } else if (!form.get("image_url")) {
@@ -292,8 +322,9 @@ export class FakeGraph {
         return this.err(res, 400, "is_ai_generated is not available for carousel children");
       }
       this.containerForms.push(Object.fromEntries(form.entries()));
-      const imageUrl = form.get("image_url");
-      if (imageUrl) {
+      if (form.get("media_type") === "STORIES" && form.has("caption")) return this.err(res, 400, "stories take no caption");
+      const imageUrl = form.get("image_url") ?? form.get("video_url");
+      if (imageUrl && form.get("image_url")) {
         const name = imageUrl.replace(/^.*\/social\//u, "");
         if (!this.hosted.has(name)) return this.err(res, 400, "the image could not be fetched");
       }
@@ -317,6 +348,15 @@ export class FakeGraph {
       const c = this.containers.get(form.get("creation_id") ?? "");
       if (!c) return this.err(res, 400, "no such container");
       if (this.status(c) !== "FINISHED") return this.err(res, 400, `the container is ${this.status(c)}`, 9007);
+      if (c.mediaType === "STORIES") {
+        if (this.storyFail > 0) {
+          this.storyFail--;
+          return this.err(res, 500, "An unexpected error has occurred", 2);
+        }
+        c.published = true;
+        const st = this.addStory("instagram", c.imageUrl?.endsWith(".mp4") ? "video" : "image", c.imageUrl ?? "");
+        return this.send(res, 200, { id: st.id });
+      }
       c.published = true;
       const text = c.caption ?? "";
       const p = this.addPost("instagram", text, this.clock());
@@ -369,6 +409,39 @@ export class FakeGraph {
       }
       return this.send(res, 200, { id: p.id });
     }
+    if (path === `/${PAGE}/photo_stories` && method === "POST") {
+      if (need("pages_manage_posts")) return;
+      if (this.storyFail > 0) {
+        this.storyFail--;
+        return this.err(res, 500, "An unexpected error has occurred", 2);
+      }
+      const ph = this.photos.get(form.get("photo_id") ?? "");
+      if (!ph || ph.published) return this.err(res, 400, "photo_id is not an unpublished photo of this Page");
+      ph.published = true;
+      const st = this.addStory("facebook", "image", ph.url);
+      return this.send(res, 200, { success: true, post_id: st.id });
+    }
+    if (path === `/${PAGE}/video_stories` && method === "POST") {
+      if (need("pages_manage_posts")) return;
+      const phase = form.get("upload_phase");
+      if (phase === "start") {
+        const id = this.nextId();
+        this.videos.set(id, { id, uploadScript: [...this.reelUploadScript], polls: 0, finished: false, publishScript: ["published"], publishPolls: 0, story: true });
+        return this.send(res, 200, { video_id: id, upload_url: `https://rupload.facebook.com/video-upload/${VERSION}/${id}` });
+      }
+      if (phase === "finish") {
+        if (this.storyFail > 0) {
+          this.storyFail--;
+          return this.err(res, 500, "An unexpected error has occurred", 2);
+        }
+        const v = this.videos.get(form.get("video_id") ?? "");
+        if (!v || !v.story || !v.fileUrl) return this.err(res, 400, "the story video is not uploaded");
+        v.finished = true;
+        const st = this.addStory("facebook", "video", v.fileUrl);
+        return this.send(res, 200, { success: true, post_id: st.id });
+      }
+      return this.err(res, 400, "upload_phase is start or finish");
+    }
     if (path === `/${PAGE}/video_reels` && method === "POST") {
       if (need("pages_manage_posts")) return;
       // Meta's sample sends start as JSON; this plugin sends a form (both are accepted by the Graph API)
@@ -384,7 +457,7 @@ export class FakeGraph {
           return this.err(res, 500, "An unexpected error has occurred", 2);
         }
         const v = this.videos.get(form.get("video_id") ?? "");
-        if (!v || !v.fileUrl) return this.err(res, 400, "the video is not uploaded");
+        if (!v || v.story || !v.fileUrl) return this.err(res, 400, "the video is not uploaded");
         if (form.get("video_state") !== "PUBLISHED") return this.err(res, 400, "video_state");
         v.finished = true;
         v.description = form.get("description") ?? "";
@@ -405,7 +478,7 @@ export class FakeGraph {
     }
     if (path === `/${PAGE}/videos` && method === "GET") {
       if (need("pages_read_engagement")) return;
-      const data = [...this.videos.values()].filter((v) => v.finished).map((v) => {
+      const data = [...this.videos.values()].filter((v) => v.finished && !v.story).map((v) => {
         const p = this.posts.find((x) => x.media[0] === v.id);
         const last = v.publishScript[Math.min(Math.max(v.publishPolls - 1, 0), v.publishScript.length - 1)] ?? "published";
         const publish = this.videoListedPublished ?? last === "published";
