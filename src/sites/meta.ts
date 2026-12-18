@@ -238,7 +238,7 @@ export class Graph {
   /** Remove any secret this module knows from a text. */
   redact(s: string): string {
     let out = s;
-    for (const ref of [this.d.cfg.token, this.d.cfg.app_token, this.d.cfg.media_host.auth]) {
+    for (const ref of [this.d.cfg.token, this.d.cfg.app_token, this.d.cfg.insights_token, this.d.cfg.media_host.auth]) {
       if (!ref) continue;
       let v: string | null = null;
       try {

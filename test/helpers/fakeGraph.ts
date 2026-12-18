@@ -16,6 +16,8 @@ export const APP_TOKEN = "1234567890|fakeappsecret0123456789";
 export const MEDIA_AUTH = "Bearer media-secret-0123456789";
 export const IG = "17841400000000001";
 export const PAGE = "100000000000001";
+/** A read-only insights token (meta.insights_token): the insights edges take it, nothing else does. */
+export const INSIGHTS_TOKEN = "test-insights-token";
 export const ALL_SCOPES = ["instagram_basic", "instagram_content_publish", "pages_show_list", "pages_read_engagement", "pages_manage_posts"];
 
 type Status = "IN_PROGRESS" | "FINISHED" | "ERROR" | "EXPIRED" | "PUBLISHED";
@@ -76,6 +78,24 @@ export interface Published {
   media: string[];
   /** Was the journal's open record for the draft on disk when this was made? */
   journalOpenAtPublish: boolean | null;
+}
+
+/** A post's metrics as the Graph API reports them. Shapes follow Meta's IG
+ * Media Insights, Page Insights and Video Insights references. */
+export interface MetricObject {
+  /** Fields a GET /{id}?fields=... answers (absent ones are left out, as Meta does). */
+  fields?: Record<string, unknown>;
+  /** Lifetime value per insights metric; a metric not listed is not answered. */
+  insights?: Record<string, number>;
+  /** Metrics Meta ALSO answers as a `day` series (first value 0) when the
+   * request carries no period=lifetime (as it does for some Page metrics). */
+  dayToo?: string[];
+  /** Answer the `day` series too even with period=lifetime (to test parsing). */
+  alwaysBoth?: boolean;
+  /** /{video}/video_insights instead of /{id}/insights. */
+  reel?: boolean;
+  insightsError?: { status: number; code: number; message: string };
+  fieldsError?: { status: number; code: number; message: string };
 }
 
 // A hosted file is named by its path: like any static file server, a query
@@ -141,6 +161,8 @@ export class FakeGraph {
   journalPath: string | null = null;
   draftForText = new Map<string, number>();
   requests: { method: string; path: string; query: string; auth: string | undefined; body: string }[] = [];
+  /** Post metrics, by object id (an IG media id, a FB post id, a Reel video id). */
+  metricObjects = new Map<string, MetricObject>();
   private seq = 1000;
 
   constructor(clock: () => number) {
@@ -292,6 +314,11 @@ export class FakeGraph {
       if ((by !== `Bearer ${TOKEN}` && by !== `Bearer ${APP_TOKEN}`) || q.get("input_token") !== TOKEN) return this.err(res, 400, "Invalid OAuth access token", 190);
       return this.send(res, 200, { data: { app_id: "1", type: "PAGE", is_valid: this.tokenValid, expires_at: this.tokenExpiresAt, scopes: this.scopes,
         ...(this.tokenValid ? {} : { error: { message: "Session has expired", code: 190 } }) } });
+    }
+    const ins = /^\/(\d+(?:_\d+)?)\/(insights|video_insights)$/u.exec(path);
+    if (ins && method === "GET") {
+      if (req.headers.authorization !== `Bearer ${INSIGHTS_TOKEN}`) return this.err(res, 403, "(#10) requires read_insights", 10);
+      return this.insights(res, ins[1] as string, ins[2] === "video_insights", q);
     }
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return this.err(res, 400, "Invalid OAuth access token", 190);
     if (!this.tokenValid) return this.err(res, 400, "Error validating access token", 190);
@@ -501,6 +528,14 @@ export class FakeGraph {
     const one = /^\/(\d+(?:_\d+)?)$/u.exec(path);
     if (one && method === "GET") {
       const id = one[1] as string;
+      const mo = this.metricObjects.get(id);
+      if (mo) {
+        if (mo.fieldsError) return this.err(res, mo.fieldsError.status, mo.fieldsError.message, mo.fieldsError.code);
+        const want = (q.get("fields") ?? "").split(",").map((f) => f.replace(/[.(].*$/u, ""));
+        const out: Record<string, unknown> = { id };
+        for (const [k, v] of Object.entries(mo.fields ?? {})) if (want.includes(k)) out[k] = v;
+        return this.send(res, 200, out);
+      }
       const v = this.videos.get(id);
       if (v) {
         let video: string;
@@ -535,6 +570,26 @@ export class FakeGraph {
       return this.err(res, 400, "Unsupported get request");
     }
     return this.err(res, 404, `no route ${method} ${path}`);
+  }
+
+  private insights(res: ServerResponse, id: string, video: boolean, q: URLSearchParams): void {
+    const mo = this.metricObjects.get(id);
+    if (!mo || !!mo.reel !== video) {
+      return this.send(res, 400, { error: { message: `Unsupported get request. Object with ID '${id}' does not exist, cannot be loaded due to missing permissions, or does not support this operation`, type: "GraphMethodException", code: 100, error_subcode: 33 } });
+    }
+    if (mo.insightsError) return this.err(res, mo.insightsError.status, mo.insightsError.message, mo.insightsError.code);
+    const asked = (q.get("metric") ?? "").split(",").filter(Boolean);
+    const lifetimeOnly = q.get("period") === "lifetime" && !mo.alwaysBoth;
+    const data: unknown[] = [];
+    for (const name of asked) {
+      const v = mo.insights?.[name];
+      if (v === undefined) continue;
+      data.push({ name, period: "lifetime", values: [{ value: v }], title: name, id: `${id}/insights/${name}/lifetime` });
+      if (!lifetimeOnly && (mo.dayToo ?? []).includes(name)) {
+        data.push({ name, period: "day", values: [{ value: 0, end_time: "2026-01-01T08:00:00+0000" }, { value: 0, end_time: "2026-01-02T08:00:00+0000" }], title: name, id: `${id}/insights/${name}/day` });
+      }
+    }
+    this.send(res, 200, { data, paging: { previous: "https://example.invalid/prev", next: "https://example.invalid/next" } });
   }
 
   private listing(res: ServerResponse, venue: "instagram" | "facebook", q: URLSearchParams): void {

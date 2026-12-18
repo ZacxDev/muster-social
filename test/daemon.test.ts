@@ -58,6 +58,15 @@ test("a revoked token stops the loop; a network error backs off and continues", 
   assert.deepEqual(g.handled, []);
 });
 
+test("post metrics run in the loop, and their failure never stops posting", async () => {
+  let runs = 0;
+  const f = fakes({ claims: [c(5), c(6)] });
+  await runLoop({ ...f.deps, metrics: { runOnce: async () => { runs++; throw new MusterError("capability", 403, "no post_metrics"); } } });
+  assert.deepEqual(f.handled, [5, 6], "posting went on");
+  assert.ok(runs >= 2, "metrics ran on each pass");
+  assert.ok(f.logs.some((l) => /^post metrics: .*no post_metrics/u.test(l)));
+});
+
 test("while pacing says not ready, nothing is claimed", async () => {
   let claimed = 0;
   let loops = 0;

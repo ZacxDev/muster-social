@@ -4,12 +4,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import type { AwaitingCheck, Claim } from "../../src/muster/client.ts";
+import { COUNTER_KEYS, type AwaitingCheck, type Claim, type PostMetricRead } from "../../src/muster/client.ts";
 
 export const TOKEN = "mpl_test_token";
 
 export interface Fault {
-  route: "claim" | "result" | "check" | "checks" | "media" | "self" | "renew";
+  route: "claim" | "result" | "check" | "checks" | "media" | "self" | "renew" | "metrics_claim" | "metrics_answer";
   /** Answer with this status (and an error body) instead of handling. */
   status?: number;
   /** Handle the request (record it), then destroy the socket: the answer is lost. */
@@ -55,6 +55,16 @@ export class FakeMuster {
   contentMediaCalls: string[] = [];
   /** Answer every content-media read with this status (and an error body). */
   contentMediaStatus: number | null = null;
+  /** Post-metric reads due for this plugin (handed out, then leased). */
+  metricReads: PostMetricRead[] = [];
+  metricLeased = new Set<number>();
+  /** Every answer muster accepted, in order. */
+  metricAnswers: { id: number; body: Record<string, unknown> }[] = [];
+  /** Every answer muster refused (400), with the reason. */
+  metricRejects: { id: number; error: string; body: unknown }[] = [];
+  metricClaimCalls: unknown[] = [];
+  /** An older muster: no post-metrics routes at all (404). */
+  metricsRoute = true;
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => {
@@ -138,6 +148,8 @@ export class FakeMuster {
       res.end(Buffer.from(e.bytes));
       return;
     }
+
+    if (path.startsWith("/plugin/v1/post-metrics/")) return this.postMetrics(req, res, path);
 
     const route: Fault["route"] | null = path === "/plugin/v1/self" ? "self"
       : path === "/plugin/v1/drafts/claim" ? "claim"
@@ -231,5 +243,63 @@ export class FakeMuster {
       return answer(prev ? 200 : 201, { draft_id: id, ref, sha256: got, content_type: ctype, size: raw.length });
     }
     return this.send(res, 404, { error: "no route" });
+  }
+
+  /** muster's post-metric reads routes, validating answers as muster does. */
+  private async postMetrics(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (!this.metricsRoute) {
+      res.statusCode = 404;
+      res.end("404 page not found\n");
+      return;
+    }
+    const isClaim = path === "/plugin/v1/post-metrics/claim";
+    const f = this.fault(isClaim ? "metrics_claim" : "metrics_answer");
+    if (f?.status) return this.send(res, f.status, { error: "injected" });
+    if (!this.capabilities.includes("post_metrics")) return this.send(res, 403, { error: "this plugin lacks the post_metrics capability" });
+    if (req.method !== "POST") return this.send(res, 405, { error: "POST" });
+    let b: Record<string, unknown>;
+    try {
+      b = JSON.parse((await this.body(req)).toString() || "{}");
+    } catch {
+      return this.send(res, 400, { error: "the body is JSON" });
+    }
+    if (isClaim) {
+      this.metricClaimCalls.push(b);
+      const limit = b["limit"];
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 20) return this.send(res, 400, { error: "limit is 1-20" });
+      const reads = this.metricReads.splice(0, limit);
+      for (const r of reads) this.metricLeased.add(r.read_id);
+      return this.send(res, 200, { reads });
+    }
+    const m = /^\/plugin\/v1\/post-metrics\/(\d+)\/answer$/u.exec(path);
+    if (!m) return this.send(res, 404, { error: "no route" });
+    const id = Number(m[1]);
+    const reject = (error: string) => {
+      this.metricRejects.push({ id, error, body: b });
+      return this.send(res, 400, { error });
+    };
+    const allowed = new Set(["status", "observed_at", "counters", "source", "detail"]);
+    for (const k of Object.keys(b)) if (!allowed.has(k)) return reject(`unknown field ${k}`);
+    if (b["status"] !== "measured" && b["status"] !== "unavailable") return reject("status is measured or unavailable");
+    if (b["source"] !== undefined && (typeof b["source"] !== "string" || !/^[a-z0-9][a-z0-9_.-]{0,63}$/u.test(b["source"]))) return reject("source");
+    if (b["detail"] !== undefined && (typeof b["detail"] !== "string" || Buffer.byteLength(b["detail"]) > 1000)) return reject("detail is at most 1000 bytes");
+    if (b["observed_at"] !== undefined && (typeof b["observed_at"] !== "string" || !Number.isFinite(Date.parse(b["observed_at"])))) return reject("observed_at is RFC3339");
+    const c = b["counters"];
+    let nonNull = 0;
+    if (c !== undefined && c !== null) {
+      if (typeof c !== "object" || Array.isArray(c)) return reject("counters is an object");
+      for (const [k, v] of Object.entries(c as Record<string, unknown>)) {
+        if (!(COUNTER_KEYS as readonly string[]).includes(k)) return reject(`unknown counter ${k}`);
+        if (v === null) continue;
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return reject(`counter ${k} is a non-negative integer`);
+        nonNull++;
+      }
+    }
+    if (b["status"] === "measured" && nonNull === 0) return reject("measured needs at least one counter");
+    if (b["status"] === "unavailable" && c !== undefined && c !== null) return reject("unavailable carries no counters");
+    if (!this.metricLeased.has(id)) return this.send(res, 404, { error: "no such read of this plugin's" });
+    if (this.metricAnswers.some((a) => a.id === id)) return this.send(res, 409, { error: "already answered" });
+    this.metricAnswers.push({ id, body: b });
+    return this.send(res, 200, { read_id: id, state: b["status"] === "measured" ? "measured" : "unavailable" });
   }
 }
