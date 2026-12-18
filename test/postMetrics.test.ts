@@ -6,13 +6,13 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { MusterClient, type PostMetricRead } from "../src/muster/client.ts";
 import { PostMetricsLoop, METRICS_OFF_BACKOFF_MS } from "../src/postMetrics.ts";
-import { MetaMetricsReader, facebookRef, igShortcode, insightValues } from "../src/sites/metaMetrics.ts";
+import { MetaMetricsReader, facebookRef, insightValues } from "../src/sites/metaMetrics.ts";
 import type { MetaConfig } from "../src/config.ts";
 import { FakeMuster, TOKEN as MUSTER_TOKEN } from "./helpers/fakeMuster.ts";
-import { FakeGraph, IG, PAGE, TOKEN, INSIGHTS_TOKEN, VERSION } from "./helpers/fakeGraph.ts";
+import { FakeGraph, PAGE, TOKEN, INSIGHTS_TOKEN, VERSION } from "./helpers/fakeGraph.ts";
 import { tmp } from "./helpers/env.ts";
 
 const T0 = Date.UTC(2026, 0, 5, 12, 0);
@@ -54,8 +54,7 @@ function cfg(o: { insights?: boolean } = {}): MetaConfig {
 function world(o: { insights?: boolean } = {}) {
   const logs: string[] = [];
   const reader = new MetaMetricsReader({
-    cfg: cfg(o), now: () => clock.t, sleep: async () => undefined, stateDir: join(dir.dir, "state"),
-    accounts: { instagram: IG, facebook: PAGE },
+    cfg: cfg(o), now: () => clock.t, sleep: async () => undefined,
     timing: { requestTimeoutMs: 5_000, pollStepMs: 1, pollTimeoutMs: 1, rebuilds: 0, readbackTries: 1, readbackStepMs: 1, sinceSlackMs: 0, maxPages: 5 },
   });
   const client = new MusterClient({ baseUrl: m.url, token: MUSTER_TOKEN, sleep: async () => undefined, attempts: 2 });
@@ -67,9 +66,11 @@ function world(o: { insights?: boolean } = {}) {
 }
 
 let nextRead = 1;
-function read(venue: string, post_ref: string, extra: Partial<PostMetricRead> = {}): PostMetricRead {
+/** A read of the post muster knows by post_id (its post_ref is the URL a
+ * person sees: never read by). */
+function read(venue: string, post_id: string, extra: Partial<PostMetricRead> = {}): PostMetricRead {
   const sent = new Date(T0 - 25 * 3600_000).toISOString();
-  return { read_id: nextRead++, draft_id: 7, venue, post_ref, offset: "24h", sent_at: sent, due_at: new Date(T0 - 3600_000).toISOString(),
+  return { read_id: nextRead++, draft_id: 7, venue, post_id, post_ref: "https://social.example/p/NOTread/", offset: "24h", sent_at: sent, due_at: new Date(T0 - 3600_000).toISOString(),
     attempts: 0, lease_until: new Date(T0 + 15 * 60_000).toISOString(), ...extra };
 }
 
@@ -83,7 +84,7 @@ async function run(reads: PostMetricRead[], o: { insights?: boolean } = {}) {
   return { by, logs: w.logs };
 }
 
-/** An Instagram post on the account, its permalink in Graph's shape. */
+/** An Instagram post on the account, its permalink in Graph's shape: its media id. */
 function igPost(code: string, path: "p" | "reel" = "p"): string {
   const p = g.addPost("instagram", `caption ${code}`, T0 - 25 * 3600_000);
   p.permalink = `https://www.instagram.com/${path}/${code}/`;
@@ -91,14 +92,14 @@ function igPost(code: string, path: "p" | "reel" = "p"): string {
 }
 
 const insightsCalls = () => g.requests.filter((r) => /\/(insights|video_insights)$/u.test(r.path));
-const listingCalls = () => g.requests.filter((r) => r.method === "GET" && /\/media$/u.test(r.path));
+const listingCalls = () => g.requests.filter((r) => r.method === "GET" && /\/(media|posts|videos)$/u.test(r.path));
 
 // ---- positive controls: known non-zero counters arrive exactly ----
 
-test("instagram: a permalink resolves through the listing and its insights arrive exactly (graph_insights)", async () => {
+test("instagram: read by its media id, its insights arrive exactly (graph_insights), and nothing is listed", async () => {
   const id = igPost("ABCdef123");
   g.metricObjects.set(id, { insights: { reach: 240, views: 410, likes: 12, comments: 3, saved: 2, shares: 1, total_interactions: 18 } });
-  const r = read("instagram", "https://www.instagram.com/p/ABCdef123/");
+  const r = read("instagram", id);
   const { by } = await run([r]);
   assert.deepEqual(by.get(r.read_id), {
     status: "measured", observed_at: new Date(T0).toISOString(), source: "graph_insights",
@@ -108,24 +109,7 @@ test("instagram: a permalink resolves through the listing and its insights arriv
   assert.equal(call?.auth, `Bearer ${INSIGHTS_TOKEN}`, "insights go with the insights token");
   const metric = new URLSearchParams(call?.query ?? "").get("metric") ?? "";
   assert.ok(!/impressions|plays/u.test(metric), `no deprecated metric asked for: ${metric}`);
-});
-
-test("instagram: the permalink->id map is cached in the state dir; a Reel permalink and a second reader list nothing again", async () => {
-  const a = igPost("ABCdef123");
-  const b = igPost("XYZreel45", "reel");
-  g.metricObjects.set(a, { insights: { likes: 5 } });
-  g.metricObjects.set(b, { insights: { likes: 6, views: 70 } });
-  const ra = read("instagram", "https://instagram.com/p/ABCdef123"); // no www, no trailing slash
-  const rb = read("instagram", "https://www.instagram.com/reel/XYZreel45/");
-  const { by } = await run([ra, rb]);
-  assert.deepEqual(by.get(ra.read_id)?.["counters"], { likes: 5 });
-  assert.deepEqual(by.get(rb.read_id)?.["counters"], { likes: 6, views: 70 });
-  assert.equal(listingCalls().length, 1, "one listing served both reads");
-  assert.ok(existsSync(join(dir.dir, "state", "post-metrics-ids.json")));
-  const rc = read("instagram", "https://www.instagram.com/p/ABCdef123/");
-  const again = await run([rc]);
-  assert.deepEqual(again.by.get(rc.read_id)?.["counters"], { likes: 5 });
-  assert.equal(listingCalls().length, 1, "a fresh reader read the cache, not the listing");
+  assert.equal(listingCalls().length, 0, "a read never walks a listing");
 });
 
 test("facebook post: lifetime reach 167 arrives, and the insights request carries period=lifetime", async () => {
@@ -135,7 +119,7 @@ test("facebook post: lifetime reach 167 arrives, and the insights request carrie
     insights: { post_media_view: 530, post_total_media_view_unique: 167, post_reactions_like_total: 9 },
     dayToo: ["post_media_view", "post_total_media_view_unique"],
   });
-  const r = read("facebook", `https://www.facebook.com/${PAGE}/posts/2000001`);
+  const r = read("facebook", `${PAGE}_2000001`);
   const { by } = await run([r]);
   assert.deepEqual(by.get(r.read_id), {
     status: "measured", observed_at: new Date(T0).toISOString(), source: "graph_insights",
@@ -169,45 +153,38 @@ test("insightValues: the lifetime entry wins whichever order Meta lists the peri
 
 test("facebook reel: its video's Reels insights arrive (reach 167, plays 845)", async () => {
   g.metricObjects.set("3000001", { reel: true, insights: { post_impressions_unique: 167, fb_reels_total_plays: 845 } });
-  const r = read("facebook", "https://www.facebook.com/reel/3000001");
+  const r = read("facebook", "3000001");
   const { by } = await run([r]);
   assert.deepEqual(by.get(r.read_id)?.["counters"], { reach: 167, views: 845 });
   assert.equal(by.get(r.read_id)?.["source"], "graph_insights");
   assert.equal(new URLSearchParams(insightsCalls()[0]?.query ?? "").get("period"), "lifetime");
 });
 
-test("facebook: a permalink with a non-numeric post id is found in the Page's posts", async () => {
-  const p = g.addPost("facebook", "text", T0 - 25 * 3600_000);
-  p.permalink = `https://www.facebook.com/${PAGE}/posts/pfbid0ABCdef123`;
-  g.metricObjects.set(p.id, { fields: { comments: { summary: { total_count: 2 } }, shares: { count: 1 } }, insights: { post_total_media_view_unique: 50 } });
-  const r = read("facebook", `https://facebook.com/${PAGE}/posts/pfbid0ABCdef123/?ref=x`);
-  const { by } = await run([r]);
-  assert.deepEqual(by.get(r.read_id)?.["counters"], { comments: 2, shares: 1, reach: 50 });
-});
-
 // ---- negative controls: never zeros for what was not read ----
 
 test("unknown posts are unavailable with NO counters, never zeros", async () => {
   igPost("ABCdef123");
-  const notListed = read("instagram", "https://www.instagram.com/p/NOTlisted9/");
   const igUnknownId = read("instagram", "17999999999999999");
-  const fbUnknown = read("facebook", `https://www.facebook.com/${PAGE}/posts/9999999`);
-  const reelUnknown = read("facebook", "https://www.facebook.com/reel/9999998");
-  const junk = read("instagram", "https://example.com/not-a-post");
-  const { by } = await run([notListed, igUnknownId, fbUnknown, reelUnknown, junk]);
-  for (const r of [notListed, igUnknownId, fbUnknown, reelUnknown, junk]) {
+  const fbUnknown = read("facebook", `${PAGE}_9999999`);
+  const reelUnknown = read("facebook", "9999998");
+  const igJunk = read("instagram", "https://social.example/p/ABCdef123/");
+  const fbJunk = read("facebook", "pfbid0ABCdef123");
+  const all = [igUnknownId, fbUnknown, reelUnknown, igJunk, fbJunk];
+  const { by } = await run(all);
+  for (const r of all) {
     const a = by.get(r.read_id);
-    assert.equal(a?.["status"], "unavailable", `${r.post_ref}: ${JSON.stringify(a)}`);
-    assert.equal(a?.["counters"], undefined, `${r.post_ref} carries no counters`);
+    assert.equal(a?.["status"], "unavailable", `${r.post_id}: ${JSON.stringify(a)}`);
+    assert.equal(a?.["counters"], undefined, `${r.post_id} carries no counters`);
     assert.ok(String(a?.["detail"] ?? "").length > 0, "the reason is in detail");
   }
-  assert.match(String(by.get(notListed.read_id)?.["detail"]), /not among account/u);
+  assert.match(String(by.get(igJunk.read_id)?.["detail"]), /is not a media id/u);
+  assert.equal(listingCalls().length, 0, "an unknown id is never looked up in a listing");
 });
 
 test("a metric missing from Meta's answer is omitted; a metric Meta returned as 0 is sent as 0", async () => {
   const id = igPost("ABCdef123");
   g.metricObjects.set(id, { insights: { likes: 0, comments: 7, reach: 31 } }); // no views, saved, shares, total_interactions
-  const r = read("instagram", "https://www.instagram.com/p/ABCdef123/");
+  const r = read("instagram", id);
   const { by } = await run([r]);
   assert.deepEqual(by.get(r.read_id)?.["counters"], { likes: 0, comments: 7, reach: 31 });
 });
@@ -215,7 +192,7 @@ test("a metric missing from Meta's answer is omitted; a metric Meta returned as 
 test("Meta answering none of the metrics is unavailable, never an empty measured", async () => {
   const id = igPost("ABCdef123");
   g.metricObjects.set(id, { insights: {} });
-  const r = read("instagram", "https://www.instagram.com/p/ABCdef123/");
+  const r = read("instagram", id);
   const { by } = await run([r]);
   assert.equal(by.get(r.read_id)?.["status"], "unavailable");
   assert.equal(by.get(r.read_id)?.["counters"], undefined);
@@ -238,14 +215,14 @@ test("transient Graph errors are not answered: the lease lapses and muster hands
   g.metricObjects.set(`${PAGE}_2000005`, { fields: { comments: { summary: { total_count: 1 } } }, insights: { post_media_view: 1 }, insightsError: { status: 400, code: 4, message: "Application request limit reached" } });
   g.metricObjects.set(`${PAGE}_2000006`, { fieldsError: { status: 400, code: 32, message: "Page request limit reached" } });
   g.metricObjects.set("3000002", { reel: true, insightsError: { status: 400, code: 613, message: "Calls to this api have exceeded the rate limit" } });
-  const reads = [read("instagram", "https://www.instagram.com/p/ABCdef123/"), read("facebook", `${PAGE}_2000005`), read("facebook", `${PAGE}_2000006`), read("facebook", "https://www.facebook.com/reel/3000002")];
+  const reads = [read("instagram", a), read("facebook", `${PAGE}_2000005`), read("facebook", `${PAGE}_2000006`), read("facebook", "3000002")];
   const { by, logs } = await run(reads);
   assert.equal(by.size, 0, `nothing answered: ${JSON.stringify([...by])}`);
   assert.equal(logs.filter((l) => /not answered/u.test(l)).length, 4);
 });
 
-test("story venues and other venues are unavailable, and nothing is asked of Meta", async () => {
-  const reads = [read("instagram_story", "17900000000000001", { offset: "story_final" }), read("facebook_story", "100000000000001_5"), read("whatsapp_status", "abc")];
+test("a venue this plugin does not read is unavailable, and nothing is asked of Meta", async () => {
+  const reads = [read("whatsapp_status", "abc"), read("example", "17900000000000001")];
   const { by } = await run(reads);
   for (const r of reads) {
     assert.equal(by.get(r.read_id)?.["status"], "unavailable");
@@ -262,9 +239,9 @@ test("without an insights token: graph_fields, the poster's token, likes and com
   g.metricObjects.set(id, { fields: { like_count: 14, comments_count: 5 }, insights: { reach: 999, likes: 14 } });
   g.metricObjects.set(`${PAGE}_2000007`, { fields: { comments: { summary: { total_count: 8 } }, shares: { count: 3 } }, insights: { post_total_media_view_unique: 999 } });
   g.metricObjects.set("3000003", { reel: true, insights: { post_impressions_unique: 999 } });
-  const ig = read("instagram", "https://www.instagram.com/p/ABCdef123/");
+  const ig = read("instagram", id);
   const fb = read("facebook", `${PAGE}_2000007`);
-  const reel = read("facebook", "https://www.facebook.com/reel/3000003");
+  const reel = read("facebook", "3000003");
   const { by } = await run([ig, fb, reel]);
   assert.deepEqual(by.get(ig.read_id), { status: "measured", observed_at: new Date(T0).toISOString(), source: "graph_fields", counters: { likes: 14, comments: 5 } });
   assert.deepEqual(by.get(fb.read_id)?.["counters"], { comments: 8, shares: 3 });
@@ -280,8 +257,8 @@ test("instagram: insights refused (permission, or Meta's unknown error for an un
   const b = igPost("ABCdef124");
   g.metricObjects.set(a, { fields: { like_count: 4, comments_count: 1 }, insightsError: { status: 403, code: 10, message: "(#10) Application does not have permission" } });
   g.metricObjects.set(b, { fields: { like_count: 2, comments_count: 0 }, insightsError: { status: 500, code: 1, message: "An unknown error has occurred." } });
-  const ra = read("instagram", "https://www.instagram.com/p/ABCdef123/");
-  const rb = read("instagram", "https://www.instagram.com/p/ABCdef124/");
+  const ra = read("instagram", a);
+  const rb = read("instagram", b);
   const { by } = await run([ra, rb]);
   assert.deepEqual(by.get(ra.read_id)?.["counters"], { likes: 4, comments: 1 });
   assert.equal(by.get(ra.read_id)?.["source"], "graph_fields");
@@ -315,19 +292,11 @@ test("the claim asks for a bounded batch and a later pass waits for the interval
   assert.equal(m.metricClaimCalls.length, 2);
 });
 
-// ---- refs ----
+// ---- ids ----
 
-test("post_ref shapes: Instagram permalinks and Facebook post / Reel URLs", () => {
-  assert.equal(igShortcode("https://www.instagram.com/p/ABCdef123/"), "ABCdef123");
-  assert.equal(igShortcode("https://instagram.com/reel/ABCdef123"), "ABCdef123");
-  assert.equal(igShortcode("https://www.instagram.com/p/ABCdef123/?igsh=x"), "ABCdef123");
-  assert.equal(igShortcode("https://www.instagram.com/example/"), null);
-  assert.equal(igShortcode("https://example.com/p/ABCdef123/"), null);
-  assert.deepEqual(facebookRef(`https://www.facebook.com/${PAGE}/posts/2000001`), { kind: "post", id: `${PAGE}_2000001` });
-  assert.deepEqual(facebookRef("https://www.facebook.com/reel/3000001"), { kind: "video", id: "3000001" });
+test("facebook post_id shapes: a post id is <page>_<post>, a Reel's is its video id; nothing else is read", () => {
   assert.deepEqual(facebookRef(`${PAGE}_2000001`), { kind: "post", id: `${PAGE}_2000001` });
   assert.deepEqual(facebookRef("3000001"), { kind: "video", id: "3000001" });
-  assert.deepEqual(facebookRef(`https://www.facebook.com/permalink.php?story_fbid=2000001&id=${PAGE}`), { kind: "post", id: `${PAGE}_2000001` });
-  assert.equal(facebookRef(`https://www.facebook.com/${PAGE}/posts/pfbid0ABC`)?.kind, "permalink");
-  assert.equal(facebookRef("https://example.com/reel/1"), null);
+  assert.equal(facebookRef(`https://www.facebook.com/${PAGE}/posts/2000001`), null);
+  assert.equal(facebookRef("pfbid0ABC"), null);
 });

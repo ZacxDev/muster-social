@@ -15,15 +15,11 @@
 // Instagram post's like_count and comments_count, a Facebook post's comments
 // and shares (source graph_fields).
 //
-// post_ref is the draft's external ref as the poster stored it: Instagram's
-// permalink (https://www.instagram.com/p/<code>/ or /reel/<code>/), resolved
-// to a media id by listing the account's media (the map is cached in the
-// state dir); a Facebook post URL (https://www.facebook.com/<page>/posts/<id>)
-// or Reel URL (https://www.facebook.com/reel/<video>); or a bare id when the
-// poster got no permalink back.
+// A read names the post by post_id: the venue's own id the poster reported
+// on send, beside its permalink (muster schedules a read only for a post sent
+// with one, so nothing is looked up by URL). Instagram: the media id.
+// Facebook: a post id (<page>_<post>), or a Reel's video id (digits only).
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import type { Counters, CounterKey, PostMetricRead } from "../muster/client.ts";
 import { Graph, GraphError, readSecretDefault, type MetaDeps } from "./meta.ts";
 
@@ -61,18 +57,7 @@ const FB_REEL_MAP: Readonly<Record<string, CounterKey>> = {
   post_impressions_unique: "reach", fb_reels_total_plays: "views",
 };
 
-/** How far before muster's sent_at the media listing looks (clock skew, and a
- * send recorded after a slow read-back). */
-const LISTING_SLACK_MS = 6 * 3600_000;
-/** The id cache keeps at most this many refs. */
-const CACHE_MAX = 5000;
-
-export interface MetricsDeps extends MetaDeps {
-  /** The numeric account per network (the sites' configured accounts). */
-  accounts: { instagram?: string; facebook?: string };
-  /** Where the permalink -> id cache lives. */
-  stateDir: string;
-}
+export type MetricsDeps = MetaDeps;
 
 /** The read is answered with no counters: the post's fault, not a passing one. */
 class Unavailable extends Error {}
@@ -124,107 +109,14 @@ function count(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
-/** An Instagram permalink's shortcode (/p/, /reel/, /reels/ or /tv/ on
- * instagram.com, with or without www); null for anything else. Matching by
- * shortcode alone is safe: a code names one media whichever path shows it. */
-export function igShortcode(ref: string): string | null {
-  let u: URL;
-  try {
-    u = new URL(ref);
-  } catch {
-    return null;
-  }
-  if (!/^(?:www\.)?instagram\.com$/iu.test(u.hostname)) return null;
-  const m = /^\/(?:p|reels?|tv)\/([A-Za-z0-9_-]+)\/?$/u.exec(u.pathname);
-  return m ? (m[1] as string) : null;
-}
+export type FacebookRef = { kind: "post"; id: string } | { kind: "video"; id: string };
 
-export type FacebookRef = { kind: "post"; id: string } | { kind: "video"; id: string } | { kind: "permalink"; url: string };
-
-/** What a Facebook post_ref names: a post id (<page>_<post>), a Reel's video
- * id, or a permalink whose ids are not numeric (looked up in the listing). */
-export function facebookRef(ref: string): FacebookRef | null {
-  if (/^\d+_\d+$/u.test(ref)) return { kind: "post", id: ref };
-  if (/^\d+$/u.test(ref)) return { kind: "video", id: ref }; // the poster's fallback for a Reel is its video id
-  let u: URL;
-  try {
-    u = new URL(ref);
-  } catch {
-    return null;
-  }
-  if (!/^(?:www\.|m\.|web\.)?facebook\.com$/iu.test(u.hostname)) return null;
-  const path = u.pathname.replace(/\/+$/u, "");
-  let m = /^\/(?:reel|watch)\/(\d+)$/u.exec(path) ?? /^\/[^/]+\/videos\/(?:[^/]+\/)?(\d+)$/u.exec(path);
-  if (m) return { kind: "video", id: m[1] as string };
-  m = /^\/(\d+)\/posts\/(\d+)$/u.exec(path);
-  if (m) return { kind: "post", id: `${m[1]}_${m[2]}` };
-  if (path === "/permalink.php" || path === "/story.php") {
-    const story = u.searchParams.get("story_fbid") ?? "";
-    const id = u.searchParams.get("id") ?? "";
-    if (/^\d+$/u.test(story) && /^\d+$/u.test(id)) return { kind: "post", id: `${id}_${story}` };
-    return null;
-  }
-  if (/^\/[^/]+\/posts\/[^/]+$/u.test(path)) return { kind: "permalink", url: normFacebookUrl(ref) };
+/** What a Facebook post_id names: a post (<page>_<post>) or a Reel's video
+ * (digits only, as the poster reports a Reel). null for anything else. */
+export function facebookRef(postId: string): FacebookRef | null {
+  if (/^\d+_\d+$/u.test(postId)) return { kind: "post", id: postId };
+  if (/^\d+$/u.test(postId)) return { kind: "video", id: postId };
   return null;
-}
-
-/** A Facebook URL for comparison: host without www/m, no query, no trailing slash. */
-export function normFacebookUrl(ref: string): string {
-  try {
-    const u = new URL(ref.startsWith("/") ? `https://www.facebook.com${ref}` : ref);
-    return `facebook.com${u.pathname.replace(/\/+$/u, "")}`.toLowerCase();
-  } catch {
-    return ref;
-  }
-}
-
-/** The permalink -> id map, one JSON file in the state dir. */
-class IdCache {
-  private readonly path: string;
-  private map: Map<string, string> | null = null;
-
-  constructor(stateDir: string) {
-    this.path = join(stateDir, "post-metrics-ids.json");
-  }
-
-  private load(): Map<string, string> {
-    if (this.map) return this.map;
-    this.map = new Map();
-    try {
-      const j = JSON.parse(readFileSync(this.path, "utf8")) as unknown;
-      if (j && typeof j === "object" && !Array.isArray(j)) {
-        for (const [k, v] of Object.entries(j as Record<string, unknown>)) if (typeof v === "string") this.map.set(k, v);
-      }
-    } catch {
-      // none yet, or unreadable: start empty (it is only a cache)
-    }
-    return this.map;
-  }
-
-  get(key: string): string | undefined {
-    return this.load().get(key);
-  }
-
-  putAll(entries: [string, string][]): void {
-    const m = this.load();
-    let changed = false;
-    for (const [k, v] of entries) {
-      if (m.get(k) === v) continue;
-      m.delete(k);
-      m.set(k, v);
-      changed = true;
-    }
-    if (!changed) return;
-    while (m.size > CACHE_MAX) m.delete(m.keys().next().value as string);
-    try {
-      mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-      const tmp = `${this.path}.tmp`;
-      writeFileSync(tmp, JSON.stringify(Object.fromEntries(m)), { mode: 0o600 });
-      renameSync(tmp, this.path);
-    } catch {
-      // a cache that cannot be written only costs a listing next time
-    }
-  }
 }
 
 function errText(e: unknown): string {
@@ -234,12 +126,10 @@ function errText(e: unknown): string {
 export class MetaMetricsReader {
   private readonly d: MetricsDeps;
   private readonly g: Graph;
-  private readonly cache: IdCache;
 
   constructor(d: MetricsDeps) {
     this.d = d;
     this.g = new Graph(d);
-    this.cache = new IdCache(d.stateDir);
   }
 
   /** The insights token, or null: then the poster's token reads fields only. */
@@ -257,14 +147,11 @@ export class MetaMetricsReader {
     try {
       if (r.venue === "instagram") return await this.instagram(r);
       if (r.venue === "facebook") return await this.facebook(r);
-      if (r.venue === "instagram_story" || r.venue === "facebook_story") {
-        return { action: "answer", status: "unavailable", detail: `${r.venue}: story metrics are not read (Meta keeps a story's insights only while it is live)` };
-      }
       return { action: "answer", status: "unavailable", detail: `venue ${r.venue}: this plugin has no metrics reader for it` };
     } catch (e) {
       if (e instanceof Unavailable) return { action: "answer", status: "unavailable", detail: e.message };
       const c = classify(e);
-      if (c === "not_found") return { action: "answer", status: "unavailable", detail: `${r.venue} post ${r.post_ref}: ${errText(e)}` };
+      if (c === "not_found") return { action: "answer", status: "unavailable", detail: `${r.venue} post ${r.post_id}: ${errText(e)}` };
       if (c === "refused") return { action: "answer", status: "unavailable", detail: `${r.venue}: Meta refused the read: ${errText(e)}` };
       return { action: "retry", detail: `${r.venue} read ${r.read_id}: ${errText(e)}` };
     }
@@ -279,7 +166,8 @@ export class MetaMetricsReader {
   // ---- Instagram ----
 
   private async instagram(r: PostMetricRead): Promise<MetricOutcome> {
-    const id = await this.igMediaId(r);
+    const id = r.post_id.trim();
+    if (!/^\d+$/u.test(id)) throw new Unavailable(`instagram post_id ${JSON.stringify(id.slice(0, 200))} is not a media id`);
     const what = `instagram media ${id}`;
     const token = this.insightsToken();
     let note: string | undefined;
@@ -304,40 +192,13 @@ export class MetaMetricsReader {
     return this.measured(c, "graph_fields", what, note);
   }
 
-  /** The media id of an Instagram post_ref: a bare id as is; a permalink by
-   * its shortcode, from the cache or the account's media listing. */
-  private async igMediaId(r: PostMetricRead): Promise<string> {
-    const ref = r.post_ref.trim();
-    if (/^\d+$/u.test(ref)) return ref;
-    const code = igShortcode(ref);
-    if (!code) throw new Unavailable(`instagram post_ref ${JSON.stringify(ref.slice(0, 200))} is neither a media id nor an Instagram permalink`);
-    const key = `instagram:${code}`;
-    const hit = this.cache.get(key);
-    if (hit) return hit;
-    const account = this.d.accounts.instagram;
-    if (!account) throw new Unavailable("instagram: no Instagram account is configured to list its media");
-    const sent = Date.parse(r.sent_at);
-    const since = Number.isFinite(sent) ? sent - LISTING_SLACK_MS : 0;
-    const listing = await this.g.listSince(`/${account}/media`, "id,permalink,timestamp", "timestamp", since);
-    const found: [string, string][] = [];
-    for (const it of listing.items) {
-      const c = igShortcode(String(it["permalink"] ?? ""));
-      const id = String(it["id"] ?? "");
-      if (c && /^\d+$/u.test(id)) found.push([`instagram:${c}`, id]);
-    }
-    this.cache.putAll(found);
-    const id = this.cache.get(key);
-    if (id) return id;
-    throw new Unavailable(`instagram: ${ref} is not among account ${account}'s media since ${new Date(since).toISOString()}${listing.complete ? "" : " (the listing has more pages than were read)"}`);
-  }
-
   // ---- Facebook ----
 
   private async facebook(r: PostMetricRead): Promise<MetricOutcome> {
-    const ref = facebookRef(r.post_ref.trim());
-    if (!ref) throw new Unavailable(`facebook post_ref ${JSON.stringify(r.post_ref.slice(0, 200))} is neither a post or Reel id nor a Facebook post URL`);
+    const ref = facebookRef(r.post_id.trim());
+    if (!ref) throw new Unavailable(`facebook post_id ${JSON.stringify(r.post_id.slice(0, 200))} is neither a post id nor a Reel's video id`);
     if (ref.kind === "video") return this.facebookReel(ref.id);
-    const id = ref.kind === "post" ? ref.id : await this.fbPostId(r, ref.url);
+    const id = ref.id;
     const what = `facebook post ${id}`;
     // The fields read (the poster's token, which holds pages_read_engagement)
     // decides whether the post exists, so it goes first.
@@ -378,28 +239,6 @@ export class MetaMetricsReader {
     if (!token) throw new Unavailable(`facebook reel ${videoId}: a Reel's metrics need meta.insights_token (read_insights)`);
     const res = await this.g.call("GET", `/${videoId}/video_insights`, { metric: FB_REEL_METRICS, period: "lifetime" }, token);
     return this.measured(insightValues(res, FB_REEL_MAP), "graph_insights", `facebook reel ${videoId}`);
-  }
-
-  /** A Facebook permalink whose ids are not numeric: found in the Page's posts. */
-  private async fbPostId(r: PostMetricRead, url: string): Promise<string> {
-    const key = `facebook:${url}`;
-    const hit = this.cache.get(key);
-    if (hit) return hit;
-    const page = this.d.accounts.facebook;
-    if (!page) throw new Unavailable("facebook: no Page is configured to list its posts");
-    const sent = Date.parse(r.sent_at);
-    const since = Number.isFinite(sent) ? sent - LISTING_SLACK_MS : 0;
-    const listing = await this.g.listSince(`/${page}/posts`, "id,permalink_url,created_time", "created_time", since);
-    const found: [string, string][] = [];
-    for (const it of listing.items) {
-      const p = String(it["permalink_url"] ?? "");
-      const id = String(it["id"] ?? "");
-      if (p && /^\d+_\d+$/u.test(id)) found.push([`facebook:${normFacebookUrl(p)}`, id]);
-    }
-    this.cache.putAll(found);
-    const id = this.cache.get(key);
-    if (id) return id;
-    throw new Unavailable(`facebook: ${r.post_ref} is not among Page ${page}'s posts since ${new Date(since).toISOString()}${listing.complete ? "" : " (the listing has more pages than were read)"}`);
   }
 }
 

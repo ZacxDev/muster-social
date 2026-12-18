@@ -572,6 +572,15 @@ needs muster's `post_metrics` capability for it; without it (403), or on a
 muster with no such routes (404), it logs once, asks again every 30 minutes,
 and posting is not affected.
 
+**The post id.** On every Instagram or Facebook post (a feed post, a
+carousel, a Reel) the plugin reports the venue's own id of the post as the
+result's `post_id`, beside `external_ref` (the permalink, unchanged): the
+Instagram media id, the Facebook post id (`<page>_<post>`) or a Reel's video
+id. A read is made by that id, never by URL. muster schedules reads only for
+a post sent with a `post_id`, so **posts sent by an older version (or by
+hand, through `resolve --posted`) are never read**, and a story (which
+reports none) is never read either.
+
 Every 5 minutes the daemon claims up to 10 due reads
 (`POST /plugin/v1/post-metrics/claim`), reads each from Meta and answers
 (`POST /plugin/v1/post-metrics/{read_id}/answer`) with `measured` and the
@@ -582,17 +591,14 @@ counters Meta returned, or `unavailable` with the reason in `detail`.
 | Instagram post, carousel or Reel | `GET /{media}/insights?metric=reach,views,likes,comments,saved,shares,total_interactions` | `like_count`, `comments_count` |
 | Facebook post | `comments.summary`, `shares` fields, plus `GET /{post}/insights?metric=post_media_view,post_total_media_view_unique,post_reactions_like_total&period=lifetime` | `comments.summary`, `shares` |
 | Facebook Reel | `GET /{video}/video_insights?metric=post_impressions_unique,fb_reels_total_plays&period=lifetime` (reach, views) | unavailable |
-| a story, or any other venue | unavailable (a story's insights exist only while it is live) | unavailable |
+| any other venue | unavailable | unavailable |
 
 - A counter is sent only when Meta returned it: a metric missing from Meta's
   answer is left out, never sent as 0. A post that cannot be found (Meta says
-  the id does not exist, or the permalink is not among the account's media)
-  is `unavailable` with no counters. One exception, by Meta's own semantics:
+  the id does not exist, or the id is not a media / post / video id) is
+  `unavailable` with no counters. One exception, by Meta's own semantics:
   a Facebook post's `shares` field is left out when it was never shared, so it
   is read as 0 when the same answer carries the comments summary.
-- An Instagram permalink is resolved to its media id by listing the
-  account's media (by shortcode; `/p/` and `/reel/`, with or without `www`).
-  The map is cached in `state_dir/post-metrics-ids.json`.
 - Rate limits (Meta codes 4, 17, 32, 613), 5xx and network errors are not
   answered: the read's lease lapses and muster hands it out again (it gives up
   on its own a day after the read was due). So is a token Meta refuses.

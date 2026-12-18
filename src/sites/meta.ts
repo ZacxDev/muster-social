@@ -463,7 +463,8 @@ async function findPost(g: Graph, venue: MetaVenue, account: string, bodySha256:
   const hit = hits[0];
   if (hit) {
     const ref = String(hit[ig ? "permalink" : "permalink_url"] ?? "") || String(hit["id"] ?? "");
-    return { state: "found", ref, detail: `${venue} post ${String(hit["id"] ?? "")} has this exact text` };
+    const postId = String(hit["id"] ?? "");
+    return { state: "found", ref, ...(postId ? { postId } : {}), detail: `${venue} post ${String(hit["id"] ?? "")} has this exact text` };
   }
   // A Facebook Reel's text is its video's description: look in the Page's
   // videos too. Best effort: a hit there counts (found, or two: unsure), but a
@@ -493,7 +494,7 @@ async function findPageVideo(g: Graph, page: string, bodySha256: string, sinceMs
   // A video with this text that Meta does not (yet) call published is not a post: never adopted.
   const pub = reelStatus(hit).publishing;
   if (pub !== "published" && pub !== "complete") return { state: "unsure", detail: `facebook video ${id} has this exact text but is not published (${pub || "no status"})` };
-  return { state: "found", ref: facebookUrl(String(hit["permalink_url"] ?? "")) || id, detail: `facebook video ${id} has this exact text` };
+  return { state: "found", ref: facebookUrl(String(hit["permalink_url"] ?? "")) || id, ...(id ? { postId: id } : {}), detail: `facebook video ${id} has this exact text` };
 }
 
 /** Facebook answers a video's permalink_url as a path ("/reel/1"): make it a URL. */
@@ -517,14 +518,14 @@ async function readBack(g: Graph, d: MetaDeps, T: MetaTiming, venue: MetaVenue, 
         const p = await g.call("GET", `/${id}`, { fields: ig ? "id,caption,permalink" : "id,message,permalink_url" });
         const same = sha256Hex(String(p[ig ? "caption" : "message"] ?? "")) === ctx.bodySha256;
         if (!same) ctx.log(`${venue}: post ${id} reads back with a text other than the approved body`);
-        return { phase: "clicked", state: "posted", ref: String(p[ig ? "permalink" : "permalink_url"] ?? "") || id,
+        return { phase: "clicked", state: "posted", ref: String(p[ig ? "permalink" : "permalink_url"] ?? "") || id, postId: id,
           detail: `${venue} post ${id} read back${same ? "" : " (its text differs from the approved body)"}` };
       } catch (e) {
         errors.push(errText(e));
       }
     }
     const f = await findPost(g, venue, ctx.account, ctx.bodySha256, gateAt - T.sinceSlackMs);
-    if (f.state === "found") return { phase: "clicked", state: "posted", ref: f.ref, detail: `${why}; found by its text: ${f.detail}` };
+    if (f.state === "found") return { phase: "clicked", state: "posted", ref: f.ref, ...(f.postId ? { postId: f.postId } : {}), detail: `${why}; found by its text: ${f.detail}` };
     errors.push(f.detail);
   }
   return { phase: "clicked", state: "unknown", detail: `${why}; not read back${id ? ` (the call returned id ${id})` : ""}: ${errors.slice(-3).join("; ")}` };
@@ -758,7 +759,7 @@ async function readBackFacebookReel(g: Graph, d: MetaDeps, T: MetaTiming, ctx: A
       if (s.publishing === "published" || s.publishing === "complete") {
         const same = sha256Hex(String(r["description"] ?? "")) === ctx.bodySha256;
         if (same === false) ctx.log(`facebook: reel ${id} reads back with a text other than the approved body`);
-        return { phase: "clicked", state: "posted", ref: facebookUrl(String(r["permalink_url"] ?? "")) || id,
+        return { phase: "clicked", state: "posted", ref: facebookUrl(String(r["permalink_url"] ?? "")) || id, postId: id,
           detail: `facebook reel ${id} read back published${same ? "" : " (its text differs from the approved body)"}` };
       }
       lastSeen = `video ${id} is ${s.video || "?"}, publishing ${s.publishing || "?"}${s.error ? `: ${s.error}` : ""}`;
@@ -769,7 +770,7 @@ async function readBackFacebookReel(g: Graph, d: MetaDeps, T: MetaTiming, ctx: A
     if (d.now() >= end) break;
   }
   const f = await findPost(g, "facebook", ctx.account, ctx.bodySha256, gateAt - T.sinceSlackMs);
-  if (f.state === "found") return { phase: "clicked", state: "posted", ref: f.ref, detail: `${why}; found by its text: ${f.detail}` };
+  if (f.state === "found") return { phase: "clicked", state: "posted", ref: f.ref, ...(f.postId ? { postId: f.postId } : {}), detail: `${why}; found by its text: ${f.detail}` };
   return { phase: "clicked", state: "unknown", detail: `${why}; reel ${id} not read back as published: ${lastSeen}; ${f.detail}` };
 }
 

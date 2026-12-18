@@ -66,9 +66,12 @@ export interface SelfInfo {
 export interface PostMetricRead {
   read_id: number;
   draft_id: number;
-  /** instagram, facebook, instagram_story, facebook_story, or any other venue. */
+  /** instagram, facebook, or any other venue. */
   venue: string;
-  /** The draft's external ref, as the poster stored it. */
+  /** The venue's own id of the post, as this plugin reported it on send
+   * (the result's post_id): what the read is made by. */
+  post_id: string;
+  /** The draft's external ref (a URL, for a person), as the poster stored it. */
   post_ref: string;
   offset: string;
   sent_at: string;
@@ -76,6 +79,9 @@ export interface PostMetricRead {
   attempts: number;
   lease_until: string;
 }
+
+/** A venue's post id as muster takes it (its plugin_reply_drafts CHECK). */
+export const POST_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/u;
 
 /** muster's closed counter set. A key is present only when the venue reported it. */
 export const COUNTER_KEYS = ["likes", "comments", "shares", "saves", "reach", "views", "interactions", "replies"] as const;
@@ -257,11 +263,15 @@ export class MusterClient {
     return c;
   }
 
-  async result(draftId: number, res: { ok: boolean; external_ref?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }> {
+  async result(draftId: number, res: { ok: boolean; external_ref?: string; post_id?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }> {
     const path = `/plugin/v1/drafts/${draftId}/result`;
     const body = {
       ok: res.ok,
       external_ref: (res.external_ref ?? "").slice(0, 200),
+      // The venue's own id beside the URL, with a send only (muster refuses
+      // it otherwise): what muster's post-metric reads are made by. An id
+      // muster would refuse is left out rather than failing the result.
+      ...(res.ok && res.post_id && POST_ID_RE.test(res.post_id) ? { post_id: res.post_id } : {}),
       detail: truncateBytes(res.detail ?? "", 4096),
       // muster refuses nothing_sent with ok: true; only a failure may assert it
       ...(res.nothing_sent && !res.ok ? { nothing_sent: true } : {}),
@@ -369,8 +379,8 @@ export class MusterClient {
     const list = (r.json as { reads?: unknown })?.reads;
     if (!Array.isArray(list)) throw new MusterError("protocol", 200, "post-metrics claim answer has no reads list", r.json);
     for (const x of list as PostMetricRead[]) {
-      if (typeof x?.read_id !== "number" || typeof x.post_ref !== "string" || typeof x.venue !== "string") {
-        throw new MusterError("protocol", 200, "post-metrics claim answer has a read without read_id/venue/post_ref", r.json);
+      if (typeof x?.read_id !== "number" || typeof x.post_id !== "string" || typeof x.venue !== "string") {
+        throw new MusterError("protocol", 200, "post-metrics claim answer has a read without read_id/venue/post_id", r.json);
       }
     }
     return list as PostMetricRead[];

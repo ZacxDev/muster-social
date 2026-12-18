@@ -78,15 +78,9 @@ async function build(cfg: Config) {
 /** The post-metric reads loop, when an Instagram or Facebook venue is
  * configured (the reader answers every other venue unavailable). */
 function metricsFor(cfg: Config, client: MusterClient, sleep: (ms: number) => Promise<void>): PostMetricsLoop | undefined {
-  const on = (["instagram", "facebook", "instagram_story", "facebook_story"] as const).some((v) => cfg.sites[v]?.enabled);
+  const on = (["instagram", "facebook"] as const).some((v) => cfg.sites[v]?.enabled);
   if (!cfg.meta || !on) return undefined;
-  const acct = (a: Venue, b: Venue) => (cfg.sites[a]?.account || cfg.sites[b]?.account) || undefined;
-  const ig = acct("instagram", "instagram_story");
-  const fb = acct("facebook", "facebook_story");
-  const reader = new MetaMetricsReader({
-    cfg: cfg.meta, now: Date.now, sleep, stateDir: cfg.state_dir,
-    accounts: { ...(ig ? { instagram: ig } : {}), ...(fb ? { facebook: fb } : {}) },
-  });
+  const reader = new MetaMetricsReader({ cfg: cfg.meta, now: Date.now, sleep });
   return new PostMetricsLoop({
     claim: (n) => client.claimPostMetrics(n), answer: (id, a) => client.answerPostMetric(id, a),
     read: (r) => reader.read(r), now: Date.now, log,

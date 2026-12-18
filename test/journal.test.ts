@@ -18,8 +18,14 @@ test("a journal survives a restart: records are on disk, state is re-derived", (
     assert.ok(s);
     assert.equal(phaseOf(s), "posted");
     assert.deepEqual(resultFor(s), { ok: true, external_ref: "https://x.com/me/status/9", detail: "read back" });
+    // A posted outcome journaled WITH the venue's post id reports it beside the ref.
+    a.append({ t: "claimed", draft_id: 2, venue: "x", target_kind: "post", target_ref: "", body_sha256: "h", at: 4 });
+    a.append({ t: "open", draft_id: 2, venue: "x", at: 5 });
+    a.append({ t: "outcome", draft_id: 2, state: "posted", ref: "https://x.com/me/status/10", post_id: "10", detail: "read back", at: 6 });
+    assert.deepEqual(resultFor(new Journal(p).get(2) as NonNullable<ReturnType<Journal["get"]>>),
+      { ok: true, external_ref: "https://x.com/me/status/10", post_id: "10", detail: "read back" });
     assert.equal(b.lastOpenAt("x"), 2);
-    assert.equal(readFileSync(p, "utf8").split("\n").filter(Boolean).length, 3);
+    assert.equal(readFileSync(p, "utf8").split("\n").filter(Boolean).length, 6);
   } finally {
     t.done();
   }

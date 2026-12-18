@@ -37,7 +37,7 @@ export type JournalRecord =
   | { t: "claimed"; draft_id: number; venue: string; target_kind: string; target_ref: string; body_sha256: string; at: number }
   | { t: "refused"; draft_id: number; code: string; detail: string; at: number }
   | { t: "open"; draft_id: number; venue: string; at: number }
-  | { t: "outcome"; draft_id: number; state: "posted" | "unknown"; ref?: string; detail: string; at: number; adopted?: boolean; story_wanted?: boolean }
+  | { t: "outcome"; draft_id: number; state: "posted" | "unknown"; ref?: string; post_id?: string; detail: string; at: number; adopted?: boolean; story_wanted?: boolean }
   | { t: "resolved"; draft_id: number; as: "posted" | "not_posted"; ref?: string; note?: string; at: number }
   | { t: "reported"; draft_id: number; ok: boolean; status: string; at: number }
   | { t: "story_open"; draft_id: number; at: number }
@@ -78,10 +78,10 @@ export function isUnresolved(s: DraftState): boolean {
  * nothing reached the venue, which lets the owner retry it): a refusal is
  * written only when no `open` record exists, i.e. the publishing call was
  * never made. An unknown outcome is never reported, so never carries it. */
-export function resultFor(s: DraftState): { ok: boolean; external_ref: string; detail: string; nothing_sent?: true } | null {
+export function resultFor(s: DraftState): { ok: boolean; external_ref: string; post_id?: string; detail: string; nothing_sent?: true } | null {
   switch (phaseOf(s)) {
     case "posted":
-      return { ok: true, external_ref: s.outcome?.ref ?? "", detail: (s.outcome?.detail ?? "") + storyNote(s) };
+      return { ok: true, external_ref: s.outcome?.ref ?? "", ...(s.outcome?.post_id ? { post_id: s.outcome.post_id } : {}), detail: (s.outcome?.detail ?? "") + storyNote(s) };
     case "resolved_posted":
       return { ok: true, external_ref: s.resolved?.ref ?? "", detail: "the owner confirmed it was posted" + (s.resolved?.note ? `: ${s.resolved.note}` : "") };
     case "resolved_not_posted":

@@ -20,7 +20,7 @@ import { startOfUtcDay } from "./sites/meta.ts";
 import type { SiteConfig } from "./config.ts";
 
 export interface ResultSink {
-  result(draftId: number, r: { ok: boolean; external_ref?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }>;
+  result(draftId: number, r: { ok: boolean; external_ref?: string; post_id?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }>;
   /** Extend a claim's lease (muster's /renew). Optional: without it the lease is never extended. */
   renew?(draftId: number): Promise<unknown>;
 }
@@ -365,8 +365,9 @@ export class Poster {
       const state = outcome?.phase === "clicked" ? outcome.state : "unknown";
       const detail = outcome ? outcome.detail : `error after the click: ${errText(thrown)}`;
       const ref = outcome?.phase === "clicked" ? outcome.ref : undefined;
+      const postId = outcome?.phase === "clicked" && state === "posted" ? outcome.postId : undefined;
       const storyWanted = state === "posted" && r.story !== undefined;
-      J.append({ t: "outcome", draft_id: id, state, ...(ref ? { ref } : {}), detail, ...(storyWanted ? { story_wanted: true } : {}), at: this.d.now() });
+      J.append({ t: "outcome", draft_id: id, state, ...(ref ? { ref } : {}), ...(postId ? { post_id: postId } : {}), detail, ...(storyWanted ? { story_wanted: true } : {}), at: this.d.now() });
       if (state === "posted") {
         if (storyWanted && r.story) await r.story();
         await this.report(J.get(id) as DraftState);
@@ -433,7 +434,7 @@ export class Poster {
       const f = await adapter.findPost(site.account, sha, since);
       if (f.state === "found") {
         // An adopted post gets no story (its media are not at hand now); its result says so.
-        this.d.journal.append({ t: "outcome", draft_id: s.draftId, state: "posted", ref: f.ref, adopted: true, detail: `adopted after an unknown outcome: ${f.detail}`,
+        this.d.journal.append({ t: "outcome", draft_id: s.draftId, state: "posted", ref: f.ref, ...(f.postId ? { post_id: f.postId } : {}), adopted: true, detail: `adopted after an unknown outcome: ${f.detail}`,
           ...(adapter.sharesStories ? { story_wanted: true } : {}), at: this.d.now() });
         this.d.log(`draft ${s.draftId}: adopted ${f.ref} on ${venue}`);
       } else {

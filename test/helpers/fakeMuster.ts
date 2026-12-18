@@ -22,6 +22,8 @@ export interface Fault {
 export interface ResultReceipt {
   ok: boolean;
   external_ref: string;
+  /** The venue's own id of a posted post, beside external_ref. */
+  post_id?: string;
   detail: string;
   /** Present only when the plugin asserted that nothing reached the venue. */
   nothing_sent?: boolean;
