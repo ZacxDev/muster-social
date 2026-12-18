@@ -200,6 +200,7 @@ test("crash after publish: the next run adopts the post by its exact caption and
   assert.equal(s?.outcome?.adopted, true);
   assert.equal(m.results.get(4)?.ok, true);
   assert.equal(m.results.get(4)?.external_ref, g.posts[0]?.permalink);
+  assert.equal(m.results.get(4)?.post_id, g.posts[0]?.id, "an adopted post reports its media id as post_id");
   assert.equal(w2.poster.readyToClaim().ready, true, "claiming resumes");
   assert.equal(g.publishCount(), 1, "still one post");
 });
@@ -216,6 +217,7 @@ test("a hard crash with only claimed+open on disk: the restart adopts the post m
   await w.poster.reconcile();
   assert.equal(m.results.get(5)?.ok, true);
   assert.equal(m.results.get(5)?.external_ref, p.permalink);
+  assert.equal(m.results.get(5)?.post_id, p.id, "an adopted Facebook post reports its post id as post_id");
 });
 
 test("adoption is exact: a caption differing by whitespace, an older post, or two matches are never adopted", async () => {
@@ -739,7 +741,30 @@ test("facebook reel: finish answered but never read back as published is unknown
   const id = [...g.videos.keys()][0];
   assert.equal(phaseOf(w2.journal.get(68) as never), "posted");
   assert.equal(m.results.get(68)?.external_ref, `https://www.facebook.com/reel/${id}`);
+  assert.equal(m.results.get(68)?.post_id, id, "an adopted Reel reports its video id as post_id");
   assert.equal(g.publishCount(), 1, "still one reel");
+});
+
+test("found by its text in flight (the publish answer lost): the post's media id is the result's post_id", async () => {
+  g.publishDropAnswer = 1;
+  const w = world();
+  const out = await w.poster.handle(claim(69, "Found by text", "instagram", covers(1)));
+  assert.equal(out.action, "posted");
+  const post = g.posts[0];
+  assert.match(String(m.results.get(69)?.detail), /found by its text/u);
+  assert.equal(m.results.get(69)?.external_ref, post?.permalink);
+  assert.equal(m.results.get(69)?.post_id, post?.id);
+});
+
+test("facebook reel: never read back as published by its id, but found published by its text in flight: the video id is the post_id", async () => {
+  g.reelPublishScript = ["processing"];
+  g.videoListedPublished = true;
+  const w = world();
+  const out = await w.poster.handle(claim(70, "Reel found by text", "facebook", reelMedia(10)));
+  assert.equal(out.action, "posted");
+  const id = [...g.videos.keys()][0];
+  assert.match(String(m.results.get(70)?.detail), /found by its text/u);
+  assert.equal(m.results.get(70)?.post_id, id);
 });
 
 test("facebook reel: a lost finish answer is read back by the video id; an error after finish is unknown, never failed", async () => {

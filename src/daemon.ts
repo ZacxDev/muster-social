@@ -17,8 +17,10 @@ export interface DaemonDeps {
   log: (msg: string) => void;
   /** Stop after the current step (set by SIGINT/SIGTERM). */
   stopping: () => boolean;
-  /** The post-metric reads, run between claims (it paces itself). Its
-   * failures are its own: they never stop or delay posting. */
+  /** The post-metric reads, run between claims (it paces itself, and a pass
+   * is wall-time bounded and stops between reads once stopping() is true:
+   * PostMetricsLoop's passBudgetMs and shouldYield). Its failures are its
+   * own: they never stop posting. */
   metrics?: { runOnce: () => Promise<void> };
 }
 

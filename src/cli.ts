@@ -14,7 +14,7 @@ import { pair } from "./pairing.ts";
 import { makeXAdapter } from "./sites/x.ts";
 import { makeLinkedinAdapter } from "./sites/linkedin.ts";
 import { makeMetaAdapter } from "./sites/meta.ts";
-import { MetaMetricsReader } from "./sites/metaMetrics.ts";
+import { MetaMetricsReader, type TokenState } from "./sites/metaMetrics.ts";
 import { PostMetricsLoop } from "./postMetrics.ts";
 import type { Adapter, Venue } from "./sites/types.ts";
 
@@ -77,14 +77,16 @@ async function build(cfg: Config) {
 
 /** The post-metric reads loop, when an Instagram or Facebook venue is
  * configured (the reader answers every other venue unavailable). */
-function metricsFor(cfg: Config, client: MusterClient, sleep: (ms: number) => Promise<void>): PostMetricsLoop | undefined {
+function metricsFor(cfg: Config, client: MusterClient, sleep: (ms: number) => Promise<void>, stopping: () => boolean):
+  { loop: PostMetricsLoop; token: TokenState } | undefined {
   const on = (["instagram", "facebook"] as const).some((v) => cfg.sites[v]?.enabled);
   if (!cfg.meta || !on) return undefined;
-  const reader = new MetaMetricsReader({ cfg: cfg.meta, now: Date.now, sleep });
-  return new PostMetricsLoop({
+  const reader = new MetaMetricsReader({ cfg: cfg.meta, now: Date.now, sleep, log });
+  const loop = new PostMetricsLoop({
     claim: (n) => client.claimPostMetrics(n), answer: (id, a) => client.answerPostMetric(id, a),
-    read: (r) => reader.read(r), now: Date.now, log,
+    read: (r) => reader.read(r), now: Date.now, log, shouldYield: stopping,
   });
+  return { loop, token: reader.tokenState() };
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -146,10 +148,10 @@ async function main(argv: string[]): Promise<number> {
         if (!self.capabilities.includes("draft_checks")) throw new MusterError("capability", 403, "this plugin token lacks draft_checks; outbound drafts need it (turn on Checks replies for the plugin in muster)");
         if (!self.deliver_to) log("warning: the plugin is not bound to an officer (deliver_to); no outbound drafts will come");
         log(`muster-social: plugin ${self.plugin_name} (${self.plugin_id}) for ${self.owner_login}; sites: ${Object.keys(adaptersFor(cfg)).join(", ") || "none"}`);
-        const metrics = metricsFor(cfg, b.client, b.sleep);
+        const metrics = metricsFor(cfg, b.client, b.sleep, () => stop);
         if (metrics) {
-          const mode = cfg.meta?.insights_token ? "insights (meta.insights_token), else fields" : "fields only (no meta.insights_token)";
-          log(`post metrics: ${self.capabilities.includes("post_metrics") ? "on" : "post_metrics capability not granted yet; asking anyway"}; ${mode}`);
+          const t = metrics.token;
+          log(`post metrics: ${self.capabilities.includes("post_metrics") ? "on" : "post_metrics capability not granted yet; asking anyway"}; ${t.broken ? `WARNING ${t.detail}` : t.detail}`);
         }
         let stop = false;
         const onSig = () => {
@@ -162,7 +164,7 @@ async function main(argv: string[]): Promise<number> {
           claim: (w) => b.client.claim(w), poster: b.poster, checker: b.checker,
           claimWaitSeconds: cfg.claim_wait_seconds, checkIntervalMs: cfg.check_interval_seconds * 1000,
           now: Date.now, sleep: b.sleep, log, stopping: () => stop,
-          ...(metrics ? { metrics } : {}),
+          ...(metrics ? { metrics: metrics.loop } : {}),
         });
       } finally {
         release();

@@ -54,7 +54,7 @@ function cfg(o: { insights?: boolean } = {}): MetaConfig {
 function world(o: { insights?: boolean } = {}) {
   const logs: string[] = [];
   const reader = new MetaMetricsReader({
-    cfg: cfg(o), now: () => clock.t, sleep: async () => undefined,
+    cfg: cfg(o), now: () => clock.t, sleep: async () => undefined, log: (s) => logs.push(s),
     timing: { requestTimeoutMs: 5_000, pollStepMs: 1, pollTimeoutMs: 1, rebuilds: 0, readbackTries: 1, readbackStepMs: 1, sinceSlackMs: 0, maxPages: 5 },
   });
   const client = new MusterClient({ baseUrl: m.url, token: MUSTER_TOKEN, sleep: async () => undefined, attempts: 2 });
@@ -62,7 +62,7 @@ function world(o: { insights?: boolean } = {}) {
     claim: (n) => client.claimPostMetrics(n), answer: (id, a) => client.answerPostMetric(id, a),
     read: (r) => reader.read(r), now: () => clock.t, log: (s) => logs.push(s),
   });
-  return { loop, logs };
+  return { loop, logs, reader };
 }
 
 let nextRead = 1;
@@ -252,18 +252,45 @@ test("without an insights token: graph_fields, the poster's token, likes and com
   assert.ok(g.requests.every((r) => r.auth === `Bearer ${TOKEN}`));
 });
 
-test("instagram: insights refused (permission, or Meta's unknown error for an unsupported metric) falls back to fields", async () => {
+test("instagram: insights refused (a permission) fall back to fields; Meta's unknown error (code 1) is NOT answered", async () => {
   const a = igPost("ABCdef123");
   const b = igPost("ABCdef124");
+  const c = igPost("ABCdef125");
   g.metricObjects.set(a, { fields: { like_count: 4, comments_count: 1 }, insightsError: { status: 403, code: 10, message: "(#10) Application does not have permission" } });
   g.metricObjects.set(b, { fields: { like_count: 2, comments_count: 0 }, insightsError: { status: 500, code: 1, message: "An unknown error has occurred." } });
+  g.metricObjects.set(c, { fields: { like_count: 3, comments_count: 0 }, insightsError: { status: 400, code: 1, message: "An unknown error has occurred." } });
   const ra = read("instagram", a);
   const rb = read("instagram", b);
-  const { by } = await run([ra, rb]);
+  const rc = read("instagram", c);
+  const { by, logs } = await run([ra, rb, rc]);
   assert.deepEqual(by.get(ra.read_id)?.["counters"], { likes: 4, comments: 1 });
   assert.equal(by.get(ra.read_id)?.["source"], "graph_fields");
   assert.match(String(by.get(ra.read_id)?.["detail"]), /insights not read/u);
-  assert.deepEqual(by.get(rb.read_id)?.["counters"], { likes: 2, comments: 0 });
+  for (const r of [rb, rc]) {
+    assert.equal(by.has(r.read_id), false, `code 1 (${r.post_id}) is left for the lease to lapse, never answered fields-only`);
+  }
+  assert.equal(logs.filter((l) => /not answered/u.test(l)).length, 2);
+});
+
+test("a configured insights token that cannot be read is said ONCE, loudly, with its source and never a value; startup state says so", async () => {
+  delete process.env[ENV]; // configured (meta.insights_token.env) but unset
+  const id = igPost("ABCdef123");
+  g.metricObjects.set(id, { fields: { like_count: 1, comments_count: 0 } });
+  m.metricReads.push(read("instagram", id), read("instagram", id));
+  const w = world();
+  const st = w.reader.tokenState();
+  assert.deepEqual([st.mode, st.broken], ["fields", true]);
+  assert.match(st.detail, new RegExp(`configured \\(\\$${ENV}\\) but cannot be read`, "u"));
+  await w.loop.runOnce();
+  const warn = w.logs.filter((l) => /WARNING meta\.insights_token is configured/u.test(l));
+  assert.equal(warn.length, 1, `warned once over two reads: ${JSON.stringify(w.logs)}`);
+  assert.ok(!w.logs.join("\n").includes(INSIGHTS_TOKEN), "no token value in any log");
+  // CONTROL: set, it is insights; not configured, it is plain fields (not broken).
+  process.env[ENV] = INSIGHTS_TOKEN;
+  assert.deepEqual([world().reader.tokenState().mode, world().reader.tokenState().broken], ["insights", false]);
+  assert.match(world().reader.tokenState().detail, new RegExp(`from \\$${ENV}`, "u"));
+  const plain = world({ insights: false }).reader.tokenState();
+  assert.deepEqual([plain.mode, plain.broken], ["fields", false]);
 });
 
 // ---- the loop never takes posting down ----
@@ -280,6 +307,35 @@ test("a muster without post_metrics (403) or without the route (404) is logged o
   await w.loop.runOnce();
   assert.equal(m.requests.filter((r) => r.path === "/plugin/v1/post-metrics/claim").length, 2);
   assert.equal(w.logs.filter((l) => /post metrics: muster answered/u.test(l)).length, 1, "logged once");
+});
+
+test("a slow Graph cannot hold posting: a pass stops starting reads past its budget, and between reads once stopping", async () => {
+  // Each read takes 15 s of the fake clock (a hung Graph answering at its timeout).
+  const reads = Array.from({ length: 10 }, (_, i) => read("instagram", String(17900000000000100 + i)));
+  m.metricReads.push(...reads);
+  const client = new MusterClient({ baseUrl: m.url, token: MUSTER_TOKEN, sleep: async () => undefined, attempts: 2 });
+  const logs: string[] = [];
+  let readsMade = 0;
+  let stopping = false;
+  const loop = new PostMetricsLoop({
+    claim: (n) => client.claimPostMetrics(n), answer: (id, a) => client.answerPostMetric(id, a),
+    read: async () => { readsMade++; clock.t += 15_000; return { action: "answer", status: "unavailable", detail: "slow" }; },
+    now: () => clock.t, log: (s) => logs.push(s), passBudgetMs: 20_000, intervalMs: 60_000, shouldYield: () => stopping,
+  });
+  const start = clock.t;
+  await loop.runOnce();
+  assert.equal(readsMade, 2, "15 s + 15 s spends the 20 s budget: no third read starts");
+  assert.ok(logs.some((l) => /over its 20s budget; 8 read\(s\) left/u.test(l)), JSON.stringify(logs));
+  // The next pass is due an interval after this one ENDED (start + 30 s), not after it began.
+  clock.t = start + 30_000 + 60_000 - 1;
+  await loop.runOnce();
+  assert.equal(readsMade, 2, "not due yet: the interval counts from the pass's end");
+  clock.t += 1;
+  stopping = true;
+  m.metricReads.push(...reads.slice(0, 3).map((r) => ({ ...r, read_id: r.read_id + 1000 })));
+  await loop.runOnce();
+  assert.equal(readsMade, 3, "stopping: the pass ends after the read in hand");
+  assert.ok(logs.some((l) => /pass stopped/u.test(l)));
 });
 
 test("the claim asks for a bounded batch and a later pass waits for the interval", async () => {

@@ -19,7 +19,16 @@ export interface PostMetricsDeps {
   limit?: number;
   /** After a 403/404 on the claim route. Default 30 minutes. */
   offBackoffMs?: number;
+  /** A pass's wall-time budget: no new read starts once it is spent (the
+   * rest stay leased, lapse, and muster hands them out again). Default 20 s.
+   * So a slow or hung Graph API delays posting by at most this plus one
+   * read's own request timeouts. */
+  passBudgetMs?: number;
+  /** Checked between reads: true stops the pass (the daemon is stopping). */
+  shouldYield?: () => boolean;
 }
+
+export const METRICS_PASS_BUDGET_MS = 20_000;
 
 export const DEFAULT_METRICS_INTERVAL_MS = 5 * 60_000;
 export const METRICS_OFF_BACKOFF_MS = 30 * 60_000;
@@ -33,11 +42,19 @@ export class PostMetricsLoop {
     this.d = d;
   }
 
-  /** One claim and its answers when due; a no-op otherwise. Never throws. */
+  /** One claim and its answers when due; a no-op otherwise. Never throws.
+   * The next pass is due an interval after THIS one ENDS. */
   async runOnce(): Promise<void> {
     const now = this.d.now();
     if (now < this.nextAt) return;
-    this.nextAt = now + (this.d.intervalMs ?? DEFAULT_METRICS_INTERVAL_MS);
+    try {
+      await this.pass(now);
+    } finally {
+      if (this.nextAt <= this.d.now()) this.nextAt = this.d.now() + (this.d.intervalMs ?? DEFAULT_METRICS_INTERVAL_MS);
+    }
+  }
+
+  private async pass(now: number): Promise<void> {
     let reads: PostMetricRead[];
     try {
       reads = await this.d.claim(this.d.limit ?? 10);
@@ -54,7 +71,12 @@ export class PostMetricsLoop {
       return;
     }
     this.offLogged = false;
-    for (const r of reads) {
+    const budget = this.d.passBudgetMs ?? METRICS_PASS_BUDGET_MS;
+    for (const [i, r] of reads.entries()) {
+      if (i > 0 && (this.d.shouldYield?.() || this.d.now() - now >= budget)) {
+        this.d.log(`post metrics: pass ${this.d.shouldYield?.() ? "stopped" : `over its ${Math.round(budget / 1000)}s budget`}; ${reads.length - i} read(s) left to lapse and be handed out again`);
+        return;
+      }
       let out: MetricOutcome;
       try {
         out = await this.d.read(r);

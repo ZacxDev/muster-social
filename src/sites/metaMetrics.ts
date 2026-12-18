@@ -4,7 +4,11 @@
 //
 // The rule every branch keeps: a counter is sent only when Meta returned it.
 // A metric missing from Meta's answer is OMITTED, never 0; a post that cannot
-// be found is `unavailable` with no counters, never zeros. A failure that may
+// be found is `unavailable` with no counters, never zeros. ONE EXCEPTION, by
+// Meta's own semantics: Facebook leaves a post's `shares` field out when it
+// was never shared, so `shares` is sent as 0 when the same answer carries the
+// comments summary (proof Meta honoured the field list), and left out
+// otherwise. A failure that may
 // pass (5xx, rate limits, the network, a token Meta refuses) is not answered
 // at all: the read's lease lapses and muster hands it out again (it gives up
 // on its own a day after the read was due).
@@ -21,7 +25,7 @@
 // Facebook: a post id (<page>_<post>), or a Reel's video id (digits only).
 
 import type { Counters, CounterKey, PostMetricRead } from "../muster/client.ts";
-import { Graph, GraphError, readSecretDefault, type MetaDeps } from "./meta.ts";
+import { Graph, GraphError, describeSecret, readSecretDefault, type MetaDeps } from "./meta.ts";
 
 type Json = Record<string, unknown>;
 
@@ -57,7 +61,19 @@ const FB_REEL_MAP: Readonly<Record<string, CounterKey>> = {
   post_impressions_unique: "reach", fb_reels_total_plays: "views",
 };
 
-export type MetricsDeps = MetaDeps;
+export interface MetricsDeps extends MetaDeps {
+  /** Where the reader says, ONCE, that a configured insights token cannot be
+   * read (never its value). */
+  log?: (msg: string) => void;
+}
+
+/** What the reader will read with: the insights token, or the poster's fields. */
+export interface TokenState {
+  mode: "insights" | "fields";
+  /** Configured but unreadable (or empty): loud, it is a misconfiguration. */
+  broken: boolean;
+  detail: string;
+}
 
 /** The read is answered with no counters: the post's fault, not a passing one. */
 class Unavailable extends Error {}
@@ -70,6 +86,10 @@ type ErrClass = "transient" | "auth" | "not_found" | "refused";
  * parameter Meta refuses on it). */
 export function classify(e: unknown): ErrClass {
   if (!(e instanceof GraphError)) return "transient";
+  // Code 1 ("An unknown error has occurred") arrives transient (Graph marks
+  // codes 1, 2, 4, 17, 341 so): not answered, the lease lapses and the read
+  // is handed out again (muster settles it missing a day past due if it
+  // never clears) — never a fields answer hiding a passing insights failure.
   if (e.transient || e.status >= 500 || [4, 17, 32, 613].includes(e.code ?? -1)) return "transient";
   if (e.status === 0) return "auth"; // no token to send: nothing a read can fix
   if (e.code === 190 || e.code === 102) return "auth";
@@ -132,15 +152,44 @@ export class MetaMetricsReader {
     this.g = new Graph(d);
   }
 
-  /** The insights token, or null: then the poster's token reads fields only. */
+  private tokenWarned = false;
+
+  /** What reads will use now: the insights token, the poster's fields, and
+   * whether a CONFIGURED insights token cannot be read (never its value). */
+  tokenState(): TokenState {
+    const ref = this.d.cfg.insights_token;
+    if (!ref) return { mode: "fields", broken: false, detail: "fields only (no meta.insights_token)" };
+    let v: string | null;
+    let why = "it is empty or unset";
+    try {
+      v = (this.d.readSecret ?? readSecretDefault)(ref);
+    } catch (e) {
+      v = null;
+      why = errText(e);
+    }
+    if (v) return { mode: "insights", broken: false, detail: `insights (meta.insights_token from ${describeSecret(ref)}), else fields` };
+    return { mode: "fields", broken: true, detail: `meta.insights_token is configured (${describeSecret(ref)}) but cannot be read: ${why}; reading fields only` };
+  }
+
+  /** The insights token, or null: then the poster's token reads fields only.
+   * A configured token that cannot be read is said once, loudly. */
   private insightsToken(): string | null {
     const ref = this.d.cfg.insights_token;
     if (!ref) return null;
     try {
-      return (this.d.readSecret ?? readSecretDefault)(ref);
+      const v = (this.d.readSecret ?? readSecretDefault)(ref);
+      if (v) {
+        this.tokenWarned = false;
+        return v;
+      }
     } catch {
-      return null;
+      // said below
     }
+    if (!this.tokenWarned) {
+      this.tokenWarned = true;
+      this.d.log?.(`post metrics: WARNING ${this.tokenState().detail}`);
+    }
+    return null;
   }
 
   async read(r: PostMetricRead): Promise<MetricOutcome> {
@@ -176,10 +225,10 @@ export class MetaMetricsReader {
         const res = await this.g.call("GET", `/${id}/insights`, { metric: IG_INSIGHTS_METRICS }, token);
         return this.measured(insightValues(res, IG_MAP), "graph_insights", what);
       } catch (e) {
-        // Rate limits and 5xx are retried; anything else (a refused token, a
-        // metric Meta will not give for this media) falls back to the fields
-        // read, which also decides whether the media exists at all.
-        if (classify(e) === "transient" && !isUnknownError(e)) throw e;
+        // Rate limits, 5xx and Meta's unknown error (code 1) are retried;
+        // anything else (a refused token or permission) falls back to the
+        // fields read, which also decides whether the media exists at all.
+        if (classify(e) === "transient") throw e;
         note = `insights not read: ${errText(e)}`;
       }
     }
@@ -240,12 +289,4 @@ export class MetaMetricsReader {
     const res = await this.g.call("GET", `/${videoId}/video_insights`, { metric: FB_REEL_METRICS, period: "lifetime" }, token);
     return this.measured(insightValues(res, FB_REEL_MAP), "graph_insights", `facebook reel ${videoId}`);
   }
-}
-
-/** Meta's "An unknown error has occurred" (code 1, whatever the HTTP status)
- * is what it answers for a metric a media type does not support (IG Media
- * Insights reference), so on an insights call it falls back to the fields
- * read rather than being retried until muster gives up. */
-function isUnknownError(e: unknown): boolean {
-  return e instanceof GraphError && e.code === 1;
 }
