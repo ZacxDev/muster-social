@@ -1,6 +1,6 @@
 // The long-running loop: claim approved drafts and post them one at a time,
-// sweep pending drafts for their pre-approval check, and re-send any result
-// muster has not yet recorded. Sequential on purpose: one browser job at a time.
+// sweep pending drafts for their pre-approval check, re-send any result
+// muster has not yet recorded, and answer due post-metric reads. Sequential on purpose: one browser job at a time.
 
 import type { Checker } from "./checker.ts";
 import type { Poster } from "./poster.ts";
@@ -17,6 +17,11 @@ export interface DaemonDeps {
   log: (msg: string) => void;
   /** Stop after the current step (set by SIGINT/SIGTERM). */
   stopping: () => boolean;
+  /** The post-metric reads, run between claims (it paces itself, and a pass
+   * is wall-time bounded and stops between reads once stopping() is true:
+   * PostMetricsLoop's passBudgetMs and shouldYield). Its failures are its
+   * own: they never stop posting. */
+  metrics?: { runOnce: () => Promise<void> };
 }
 
 /** Fatal: the token is revoked/unknown, or lacks a capability. Nothing a retry fixes. */
@@ -34,6 +39,13 @@ export async function runLoop(d: DaemonDeps): Promise<void> {
       if (d.now() - lastCheck >= d.checkIntervalMs) {
         lastCheck = d.now();
         await d.checker.runOnce();
+      }
+      if (d.metrics) {
+        try {
+          await d.metrics.runOnce();
+        } catch (e) {
+          d.log(`post metrics: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
       const gate = d.poster.readyToClaim();
       if (!gate.ready) {

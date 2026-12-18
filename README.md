@@ -162,7 +162,9 @@ muster-social pair --owner you@example.com --deliver-to officer:marketing:main
 `/plugins` page (or in Attention) by typing that code. The plugin then receives
 its token directly and stores it at `~/.config/muster-social/token` (mode 0600).
 You never see, copy or paste the token. The pairing asks for the `messages` and
-`draft_checks` capabilities; outbound drafts need both.
+`draft_checks` capabilities; outbound drafts need both. Post metrics (see
+"Post metrics") also need `post_metrics`, which pairing does not ask for (an
+older muster may not know it): grant it to the plugin in muster.
 
 ```sh
 muster-social login        # opens the plugin's own browser profile: sign in to each site, close the window
@@ -372,6 +374,7 @@ Unknown keys are an error, so a typo cannot silently turn a guard off.
 | `meta.media_host.auth_file` or `.auth_env` | none | the header's value |
 | `meta.rupload_url` | `https://rupload.facebook.com` | where a Facebook Reel's video is uploaded from its hosted URL (the token is sent there) |
 | `meta.label_ai_generated` | false | mark every Instagram post (image, carousel, Reel) and every Facebook Reel as made with AI (Meta's `is_ai_generated`; on a carousel it is set on the carousel, as Meta does not take it on carousel items). Facebook photo and text posts are not labelled: Meta's `/photos` and `/feed` take no such field |
+| `meta.insights_token_env` or `meta.insights_token_file` | none | a read-only token (`read_insights`) for **post metrics** (see "Post metrics"): the NAME of the environment variable holding it (e.g. `META_INSIGHTS_TOKEN`), or a mode-0600 file. Without it, or when it is empty, post metrics are read with `meta.token` and carry only likes, comments and shares |
 | `meta.share_to_story` | false | after each Instagram and Facebook post or Reel is read back as posted, also publish a **story** of it on the same network: the post's first image, or its video (see "Sharing each post to a story"). A story never changes the post's result. Off: nothing about posting changes. Never applies to the story-only venues |
 
 ## Instagram and Facebook (Graph API)
@@ -417,6 +420,7 @@ browser for them, so they also run where there is none (a server).
   "graph_version": "v24.0",
   "token_env": "META_GRAPH_TOKEN",
   "app_token_env": "META_APP_TOKEN",
+  "insights_token_env": "META_INSIGHTS_TOKEN",
   "media_host": {
     "put_url": "https://media.example.com/admin/social/{sha256}.{ext}",
     "public_url": "https://media.example.com/social/{sha256}.{ext}",
@@ -560,6 +564,47 @@ story pauses `instagram_story`, not `instagram`).
 - `meta.share_to_story` does not apply (no story of a story), and no AI label
   is sent (as on any story).
 
+### Post metrics
+
+muster can ask for each post's engagement counters a while after it went out
+(its post-metric reads: +24 h, +72 h and +7 days after the send). The plugin
+needs muster's `post_metrics` capability for it; without it (403), or on a
+muster with no such routes (404), it logs once, asks again every 30 minutes,
+and posting is not affected.
+
+**The post id.** On every Instagram or Facebook post (a feed post, a
+carousel, a Reel) the plugin reports the venue's own id of the post as the
+result's `post_id`, beside `external_ref` (the permalink, unchanged): the
+Instagram media id, the Facebook post id (`<page>_<post>`) or a Reel's video
+id. A read is made by that id, never by URL. muster schedules reads only for
+a post sent with a `post_id`, so **posts sent by an older version (or by
+hand, through `resolve --posted`) are never read**, and a story (which
+reports none) is never read either.
+
+Every 5 minutes the daemon claims up to 10 due reads
+(`POST /plugin/v1/post-metrics/claim`), reads each from Meta and answers
+(`POST /plugin/v1/post-metrics/{read_id}/answer`) with `measured` and the
+counters Meta returned, or `unavailable` with the reason in `detail`.
+
+| post | read with `meta.insights_token` (`source: graph_insights`) | without it (`source: graph_fields`) |
+|---|---|---|
+| Instagram post, carousel or Reel | `GET /{media}/insights?metric=reach,views,likes,comments,saved,shares,total_interactions` | `like_count`, `comments_count` |
+| Facebook post | `comments.summary`, `shares` fields, plus `GET /{post}/insights?metric=post_media_view,post_total_media_view_unique,post_reactions_like_total&period=lifetime` | `comments.summary`, `shares` |
+| Facebook Reel | `GET /{video}/video_insights?metric=post_impressions_unique,fb_reels_total_plays&period=lifetime` (reach, views) | unavailable |
+| any other venue | unavailable | unavailable |
+
+- A counter is sent only when Meta returned it: a metric missing from Meta's
+  answer is left out, never sent as 0. A post that cannot be found (Meta says
+  the id does not exist, or the id is not a media / post / video id) is
+  `unavailable` with no counters. One exception, by Meta's own semantics:
+  a Facebook post's `shares` field is left out when it was never shared, so it
+  is read as 0 when the same answer carries the comments summary.
+- Rate limits (Meta codes 4, 17, 32, 613), 5xx and network errors are not
+  answered: the read's lease lapses and muster hands it out again (it gives up
+  on its own a day after the read was due). So is a token Meta refuses.
+- Instagram insights that Meta refuses (a permission, or its "unknown error"
+  for a metric a media type does not support) fall back to the fields read.
+
 ### An unknown outcome is adopted, or stays unknown
 
 After the call, as for the browser sites, only `posted` or `unknown` exist. A
@@ -638,7 +683,7 @@ for what the live page really looks like.
 src/
   cli.ts              commands
   daemon.ts           the loop: check sweep, claim, post, reconcile results
-  muster/client.ts    the plugin protocol (claim, result, checks, check, media, pairing)
+  muster/client.ts    the plugin protocol (claim, result, checks, check, media, post metrics, pairing)
   pairing.ts          pairing: code, poll, token to a 0600 file
   checker.ts          draft_checks verdicts (rules, media upload, session)
   poster.ts           one claim end to end; the journaled submit gate; the guarded driver
@@ -651,6 +696,8 @@ src/
   sites/target.ts     the element check every driver action runs in the page
   sites/x.ts, sites/linkedin.ts   the browser adapters
   sites/meta.ts       the Graph API adapter (instagram, facebook): no browser
+  sites/metaMetrics.ts  post metrics from the Graph API (insights, or fields)
+  postMetrics.ts      the post-metric reads loop: claim, read, answer
   sites/dom.ts        HTML parsing (the same code reads live pages and fixtures)
   browser/playwright.ts   the real driver
 ```

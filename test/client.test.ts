@@ -53,6 +53,17 @@ test("result: retried through 5xx until recorded once", async () => {
   assert.equal(m.results.get(8)?.external_ref, "https://x.com/me/status/1");
 });
 
+test("result: post_id rides beside external_ref on a send only, and only as an id", async () => {
+  for (const id of [8, 9, 10, 11]) m.claimed.add(id);
+  await client().result(8, { ok: true, external_ref: "https://social.example/p/ABCdef123/", post_id: "17900000000000001" });
+  await client().result(9, { ok: false, external_ref: "", post_id: "17900000000000002", detail: "failed" });
+  await client().result(10, { ok: true, external_ref: "u", post_id: "https://social.example/p/ABCdef123/" });
+  await client().result(11, { ok: true, external_ref: "u" });
+  assert.equal(m.results.get(8)?.post_id, "17900000000000001");
+  assert.equal(m.results.get(8)?.external_ref, "https://social.example/p/ABCdef123/", "external_ref unchanged");
+  for (const id of [9, 10, 11]) assert.ok(!("post_id" in (m.results.get(id) ?? {})), `draft ${id}: no post_id`);
+});
+
 test("result: a lost answer is retried and muster's repeat is harmless", async () => {
   m.claimed.add(8);
   m.faults.push({ route: "result", dropAfterRecord: true, times: 1 });

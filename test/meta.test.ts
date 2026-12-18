@@ -154,7 +154,7 @@ test("instagram carousel: child containers, the carousel, FINISHED, then ONE med
   const carousel = [...g.containers.values()].find((c) => c.mediaType === "CAROUSEL");
   assert.equal(carousel?.children.length, 3);
   assert.ok([...g.containers.values()].filter((c) => c.carouselItem).every((c) => c.imageUrl?.startsWith(`${g.url}/social/`)));
-  assert.deepEqual(m.results.get(1), { ok: true, external_ref: post?.permalink, detail: `instagram post ${post?.id} read back` });
+  assert.deepEqual(m.results.get(1), { ok: true, external_ref: post?.permalink, post_id: post?.id, detail: `instagram post ${post?.id} read back` });
   assert.equal(phaseOf(w.journal.get(1) as never), "posted");
 });
 
@@ -200,6 +200,7 @@ test("crash after publish: the next run adopts the post by its exact caption and
   assert.equal(s?.outcome?.adopted, true);
   assert.equal(m.results.get(4)?.ok, true);
   assert.equal(m.results.get(4)?.external_ref, g.posts[0]?.permalink);
+  assert.equal(m.results.get(4)?.post_id, g.posts[0]?.id, "an adopted post reports its media id as post_id");
   assert.equal(w2.poster.readyToClaim().ready, true, "claiming resumes");
   assert.equal(g.publishCount(), 1, "still one post");
 });
@@ -216,6 +217,7 @@ test("a hard crash with only claimed+open on disk: the restart adopts the post m
   await w.poster.reconcile();
   assert.equal(m.results.get(5)?.ok, true);
   assert.equal(m.results.get(5)?.external_ref, p.permalink);
+  assert.equal(m.results.get(5)?.post_id, p.id, "an adopted Facebook post reports its post id as post_id");
 });
 
 test("adoption is exact: a caption differing by whitespace, an older post, or two matches are never adopted", async () => {
@@ -632,7 +634,7 @@ test("instagram reel: ONE REELS container with the hosted MP4, the exact caption
   assert.equal("is_ai_generated" in form, false, "no AI label unless configured");
   assert.equal(g.posts[0]?.text, body);
   assert.equal(g.posts[0]?.journalOpenAtPublish, true);
-  assert.deepEqual(m.results.get(60), { ok: true, external_ref: g.posts[0]?.permalink, detail: `instagram post ${g.posts[0]?.id} read back` });
+  assert.deepEqual(m.results.get(60), { ok: true, external_ref: g.posts[0]?.permalink, post_id: g.posts[0]?.id, detail: `instagram post ${g.posts[0]?.id} read back` });
   assert.ok(g.requests.some((r) => r.method === "PUT" && r.path.endsWith(".mp4")), "the video went to the media host as .mp4");
 });
 
@@ -680,7 +682,7 @@ test("facebook reel: video_reels start, rupload of the hosted URL, upload comple
   assert.equal(g.ruploads[0]?.auth, `OAuth ${TOKEN}`);
   assert.match(g.ruploads[0]?.fileUrl ?? "", new RegExp(`^${g.url}/social/[0-9a-f]{64}\\.mp4$`, "u"));
   assert.equal(g.ruploads[0]?.path, `/video-upload/${VERSION}/${v?.id}`);
-  assert.deepEqual(m.results.get(64), { ok: true, external_ref: `https://www.facebook.com/reel/${v?.id}`, detail: `facebook reel ${v?.id} read back published` });
+  assert.deepEqual(m.results.get(64), { ok: true, external_ref: `https://www.facebook.com/reel/${v?.id}`, post_id: v?.id, detail: `facebook reel ${v?.id} read back published` });
   const paths = graphPaths();
   assert.equal(paths.filter((p) => p.endsWith("/photos") || p.endsWith("/feed")).length, 0, "no photo, no feed post");
   const start = paths.indexOf(`POST /${PAGE}/video_reels`);
@@ -739,7 +741,30 @@ test("facebook reel: finish answered but never read back as published is unknown
   const id = [...g.videos.keys()][0];
   assert.equal(phaseOf(w2.journal.get(68) as never), "posted");
   assert.equal(m.results.get(68)?.external_ref, `https://www.facebook.com/reel/${id}`);
+  assert.equal(m.results.get(68)?.post_id, id, "an adopted Reel reports its video id as post_id");
   assert.equal(g.publishCount(), 1, "still one reel");
+});
+
+test("found by its text in flight (the publish answer lost): the post's media id is the result's post_id", async () => {
+  g.publishDropAnswer = 1;
+  const w = world();
+  const out = await w.poster.handle(claim(69, "Found by text", "instagram", covers(1)));
+  assert.equal(out.action, "posted");
+  const post = g.posts[0];
+  assert.match(String(m.results.get(69)?.detail), /found by its text/u);
+  assert.equal(m.results.get(69)?.external_ref, post?.permalink);
+  assert.equal(m.results.get(69)?.post_id, post?.id);
+});
+
+test("facebook reel: never read back as published by its id, but found published by its text in flight: the video id is the post_id", async () => {
+  g.reelPublishScript = ["processing"];
+  g.videoListedPublished = true;
+  const w = world();
+  const out = await w.poster.handle(claim(70, "Reel found by text", "facebook", reelMedia(10)));
+  assert.equal(out.action, "posted");
+  const id = [...g.videos.keys()][0];
+  assert.match(String(m.results.get(70)?.detail), /found by its text/u);
+  assert.equal(m.results.get(70)?.post_id, id);
 });
 
 test("facebook reel: a lost finish answer is read back by the video id; an error after finish is unknown, never failed", async () => {
@@ -899,9 +924,9 @@ test("stories off (the default): no story call on either venue, no story record,
   const recs = readFileSyncSafe(journalPath());
   assert.equal(recs.includes("story"), false, "no story_open, story_outcome or story_wanted in the journal");
   const ig = g.posts[0];
-  assert.deepEqual(m.results.get(90), { ok: true, external_ref: ig?.permalink, detail: `instagram post ${ig?.id} read back` });
+  assert.deepEqual(m.results.get(90), { ok: true, external_ref: ig?.permalink, post_id: ig?.id, detail: `instagram post ${ig?.id} read back` });
   const fb = g.posts[2];
-  assert.deepEqual(m.results.get(92), { ok: true, external_ref: fb?.permalink, detail: `facebook post ${fb?.id} read back` });
+  assert.deepEqual(m.results.get(92), { ok: true, external_ref: fb?.permalink, post_id: fb?.id, detail: `facebook post ${fb?.id} read back` });
 });
 
 test("instagram carousel + stories: after the post is journaled, ONE STORIES container of the FIRST image, polled, published behind story_open", async () => {
@@ -926,7 +951,7 @@ test("instagram carousel + stories: after the post is journaled, ONE STORIES con
   assert.deepEqual(recordsOf(94).map((r) => r.t), ["claimed", "open", "outcome", "story_open", "story_outcome", "reported"]);
   assert.equal(recordsOf(94)[2]?.story_wanted, true);
   const post = g.posts[0];
-  assert.deepEqual(m.results.get(94), { ok: true, external_ref: post?.permalink, detail: `instagram post ${post?.id} read back; story ${st?.id}` });
+  assert.deepEqual(m.results.get(94), { ok: true, external_ref: post?.permalink, post_id: post?.id, detail: `instagram post ${post?.id} read back; story ${st?.id}` });
 });
 
 test("instagram reel + stories: a STORIES container of the same video (video_url), polled to FINISHED, then published", async () => {

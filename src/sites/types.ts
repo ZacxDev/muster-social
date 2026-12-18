@@ -137,6 +137,10 @@ export interface Clicked {
   state: "posted" | "unknown";
   /** For posted: the post's URL (reported as external_ref). */
   ref?: string;
+  /** For posted: the venue's own id of the post (an API venue's media, post
+   * or video id; never a URL), reported beside ref as the result's post_id.
+   * Unset for a story: a story is never read for metrics. */
+  postId?: string;
   detail: string;
   /** An API venue sharing its posts to a story (meta.share_to_story): what
    * the story is made of. Set only on a posted outcome, and only from the
@@ -266,7 +270,7 @@ export type AccountCheck =
 
 /** A search for a post this plugin may already have made. */
 export type FindResult =
-  | { state: "found"; ref: string; detail: string }
+  | { state: "found"; ref: string; postId?: string; detail: string }
   | { state: "none"; detail: string }
   /** More than one match, or the listing could not be read in full. */
   | { state: "unsure"; detail: string };

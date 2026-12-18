@@ -71,6 +71,11 @@ export interface MetaConfig {
    * the story venues (instagram_story, facebook_story): their post IS a story.
    * Default false. */
   share_to_story?: boolean;
+  /** Optional: a read-only token for post metrics (insights). Named by file
+   * or env var like `token`; used only for the metrics reads. Without it (or
+   * when it is empty) the metrics reader falls back to `token` and reads only
+   * the counts that token can read (likes, comments, shares). */
+  insights_token?: SecretRef;
 }
 
 export interface Config {
@@ -119,7 +124,7 @@ function defaults(): Omit<Config, "server_url"> {
 const TOP = new Set(["server_url", "allow_insecure_http", "token_file", "state_dir", "media_root", "claim_wait_seconds",
   "check_session", "check_interval_seconds", "browser", "sites", "meta"]);
 const META = new Set(["graph_version", "graph_url", "token_file", "token_env", "app_token_file", "app_token_env", "media_host",
-  "rupload_url", "label_ai_generated", "share_to_story"]);
+  "rupload_url", "label_ai_generated", "share_to_story", "insights_token_file", "insights_token_env"]);
 const MEDIA_HOST = new Set(["put_url", "public_url", "auth_header", "auth_file", "auth_env"]);
 /** The Graph API venues. The story venues publish on the same accounts as
  * instagram / facebook, and each is off unless its own sites.<venue> is set. */
@@ -217,6 +222,7 @@ export function parseConfig(raw: unknown): Config {
     const auth = secretRef(mh["auth_file"], mh["auth_env"], "meta.media_host.auth", false, str);
     const token = secretRef(mr["token_file"], mr["token_env"], "meta.token", true, str);
     const appToken = secretRef(mr["app_token_file"], mr["app_token_env"], "meta.app_token", false, str);
+    const insightsToken = secretRef(mr["insights_token_file"], mr["insights_token_env"], "meta.insights_token", false, str);
     const rupload = mr["rupload_url"];
     if (rupload !== undefined && typeof rupload !== "string") throw new Error("config: meta.rupload_url is a string");
     const aiLabel = bool(mr["label_ai_generated"], false, "meta.label_ai_generated");
@@ -226,6 +232,7 @@ export function parseConfig(raw: unknown): Config {
       graph_url: checkUrl(graphUrl, allowHttp, "meta.graph_url").replace(/\/+$/u, ""),
       token: token as SecretRef,
       ...(appToken ? { app_token: appToken } : {}),
+      ...(insightsToken ? { insights_token: insightsToken } : {}),
       media_host: { put_url: tmpl("put_url"), public_url: tmpl("public_url"), auth_header: authHeader, ...(auth ? { auth } : {}) },
       ...(rupload !== undefined ? { rupload_url: checkUrl(rupload, allowHttp, "meta.rupload_url").replace(/\/+$/u, "") } : {}),
       ...(aiLabel ? { label_ai_generated: true } : {}),

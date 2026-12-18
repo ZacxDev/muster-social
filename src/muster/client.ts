@@ -62,6 +62,40 @@ export interface SelfInfo {
   deliver_to: string | null;
 }
 
+/** One due post-metric read muster leased to this plugin. */
+export interface PostMetricRead {
+  read_id: number;
+  draft_id: number;
+  /** instagram, facebook, or any other venue. */
+  venue: string;
+  /** The venue's own id of the post, as this plugin reported it on send
+   * (the result's post_id): what the read is made by. */
+  post_id: string;
+  /** The draft's external ref (a URL, for a person), as the poster stored it. */
+  post_ref: string;
+  offset: string;
+  sent_at: string;
+  due_at: string;
+  attempts: number;
+  lease_until: string;
+}
+
+/** A venue's post id as muster takes it (its plugin_reply_drafts CHECK). */
+export const POST_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/u;
+
+/** muster's closed counter set. A key is present only when the venue reported it. */
+export const COUNTER_KEYS = ["likes", "comments", "shares", "saves", "reach", "views", "interactions", "replies"] as const;
+export type CounterKey = typeof COUNTER_KEYS[number];
+export type Counters = Partial<Record<CounterKey, number>>;
+
+export interface PostMetricAnswer {
+  status: "measured" | "unavailable";
+  observed_at?: string;
+  counters?: Counters;
+  source?: string;
+  detail?: string;
+}
+
 export type ErrorKind = "auth" | "capability" | "off" | "bad_request" | "not_found" | "conflict" | "too_large"
   | "rate_limited" | "server" | "network" | "protocol";
 
@@ -229,11 +263,15 @@ export class MusterClient {
     return c;
   }
 
-  async result(draftId: number, res: { ok: boolean; external_ref?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }> {
+  async result(draftId: number, res: { ok: boolean; external_ref?: string; post_id?: string; detail?: string; nothing_sent?: boolean }): Promise<{ draft_id: number; status: string }> {
     const path = `/plugin/v1/drafts/${draftId}/result`;
     const body = {
       ok: res.ok,
       external_ref: (res.external_ref ?? "").slice(0, 200),
+      // The venue's own id beside the URL, with a send only (muster refuses
+      // it otherwise): what muster's post-metric reads are made by. An id
+      // muster would refuse is left out rather than failing the result.
+      ...(res.ok && res.post_id && POST_ID_RE.test(res.post_id) ? { post_id: res.post_id } : {}),
       detail: truncateBytes(res.detail ?? "", 4096),
       // muster refuses nothing_sent with ok: true; only a failure may assert it
       ...(res.nothing_sent && !res.ok ? { nothing_sent: true } : {}),
@@ -327,6 +365,39 @@ export class MusterClient {
         off += c.length;
       }
       return { bytes, contentType: res.headers.get("content-type") ?? "", sha256: res.headers.get("x-content-sha256") ?? "" };
+    });
+  }
+
+  /** Claim up to `limit` (1-20) due post-metric reads; each is leased to this
+   * plugin for 15 minutes. Never retried here: a lost answer only means the
+   * leases lapse and muster hands the reads out again. Needs the
+   * `post_metrics` capability (403 without it; 404 on a muster without the route). */
+  async claimPostMetrics(limit: number): Promise<PostMetricRead[]> {
+    const path = "/plugin/v1/post-metrics/claim";
+    const r = await this.raw("POST", path, { json: { limit: Math.max(1, Math.min(20, Math.floor(limit))) } });
+    if (r.status !== 200) throw this.fail("POST", path, r);
+    const list = (r.json as { reads?: unknown })?.reads;
+    if (!Array.isArray(list)) throw new MusterError("protocol", 200, "post-metrics claim answer has no reads list", r.json);
+    for (const x of list as PostMetricRead[]) {
+      if (typeof x?.read_id !== "number" || typeof x.post_id !== "string" || typeof x.venue !== "string") {
+        throw new MusterError("protocol", 200, "post-metrics claim answer has a read without read_id/venue/post_id", r.json);
+      }
+    }
+    return list as PostMetricRead[];
+  }
+
+  /** Answer one claimed read. Retried on network errors, 5xx and 429. */
+  async answerPostMetric(readId: number, a: PostMetricAnswer): Promise<{ read_id: number; state: string }> {
+    const path = `/plugin/v1/post-metrics/${readId}/answer`;
+    const body: Record<string, unknown> = { status: a.status };
+    if (a.observed_at) body["observed_at"] = a.observed_at;
+    if (a.status === "measured" && a.counters) body["counters"] = a.counters;
+    if (a.source) body["source"] = a.source;
+    if (a.detail) body["detail"] = truncateBytes(a.detail, 1000);
+    return this.idempotent(async () => {
+      const r = await this.raw("POST", path, { json: body });
+      if (r.status !== 200) throw this.fail("POST", path, r);
+      return r.json as { read_id: number; state: string };
     });
   }
 
