@@ -52,13 +52,18 @@ const FB_MAP: Readonly<Record<string, CounterKey>> = {
   post_media_view: "views", post_total_media_view_unique: "reach", post_reactions_like_total: "likes",
 };
 
-/** Facebook Reel video insights (Video Insights reference, "Reels metrics",
- * period lifetime). Only the two whose value is documented as a count are
- * read; the likes and social-action metrics answer an object whose shape the
- * reference does not give, so they are not guessed at. */
-export const FB_REEL_METRICS = "post_impressions_unique,fb_reels_total_plays";
+/** Facebook Reel video insights, period lifetime: plays only. Measured live
+ * (Graph v24.0, 2026-12-24): a Reel's video_insights offers
+ * post_video_likes_by_reaction_type, post_video_avg_time_watched,
+ * post_video_social_actions, post_video_view_time, blue_reels_play_count,
+ * fb_reels_total_plays, fb_reels_replay_count, post_video_retention_graph and
+ * post_video_followers. It offers NO reach or impressions metric, and asking
+ * for any name not on that list (post_impressions_unique was) fails the WHOLE
+ * request with 400 "(#100) The value must be a valid insights metric", so no
+ * Reel counter was ever read. Only fb_reels_total_plays is asked for. */
+export const FB_REEL_METRICS = "fb_reels_total_plays";
 const FB_REEL_MAP: Readonly<Record<string, CounterKey>> = {
-  post_impressions_unique: "reach", fb_reels_total_plays: "views",
+  fb_reels_total_plays: "views",
 };
 
 export interface MetricsDeps extends MetaDeps {
@@ -280,7 +285,7 @@ export class MetaMetricsReader {
     return this.measured({ ...c, ...ins }, Object.keys(ins).length ? "graph_insights" : "graph_fields", what);
   }
 
-  /** A Facebook Reel: its video's Reels insights (reach and plays). The
+  /** A Facebook Reel: its video's Reels insights (plays; Meta has no Reel reach). The
    * poster's token cannot read them, so without an insights token it is
    * unavailable, never guessed. */
   private async facebookReel(videoId: string): Promise<MetricOutcome> {
