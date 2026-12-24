@@ -151,13 +151,31 @@ test("insightValues: the lifetime entry wins whichever order Meta lists the peri
   assert.deepEqual(insightValues({ data: [day, life] }, map), { reach: 167 });
 });
 
-test("facebook reel: its video's Reels insights arrive (reach 167, plays 845)", async () => {
-  g.metricObjects.set("3000001", { reel: true, insights: { post_impressions_unique: 167, fb_reels_total_plays: 845 } });
+test("facebook reel: its video's Reels insights arrive (plays 45 as views; Meta offers a Reel no reach)", async () => {
+  // the values Meta answered live for one Reel (2026-12-24)
+  g.metricObjects.set("3000001", { reel: true, insights: { fb_reels_total_plays: 45, blue_reels_play_count: 43, fb_reels_replay_count: 2 } });
   const r = read("facebook", "3000001");
   const { by } = await run([r]);
-  assert.deepEqual(by.get(r.read_id)?.["counters"], { reach: 167, views: 845 });
+  assert.equal(by.get(r.read_id)?.["status"], "measured", `reel read: ${JSON.stringify(by.get(r.read_id))}`);
+  assert.deepEqual(by.get(r.read_id)?.["counters"], { views: 45 });
   assert.equal(by.get(r.read_id)?.["source"], "graph_insights");
-  assert.equal(new URLSearchParams(insightsCalls()[0]?.query ?? "").get("period"), "lifetime");
+  const q = new URLSearchParams(insightsCalls()[0]?.query ?? "");
+  assert.equal(q.get("metric"), "fb_reels_total_plays");
+  assert.equal(q.get("period"), "lifetime");
+});
+
+test("fake Graph, like Meta: one metric a Reel does not offer fails the whole video_insights request", async () => {
+  g.metricObjects.set("3000004", { reel: true, insights: { fb_reels_total_plays: 45 } });
+  const ask = async (metric: string) => {
+    const res = await fetch(`${g.url}/${VERSION}/3000004/video_insights?${new URLSearchParams({ metric, period: "lifetime" })}`, { headers: { authorization: `Bearer ${INSIGHTS_TOKEN}` } });
+    return { status: res.status, body: await res.json() as Record<string, unknown> };
+  };
+  const bad = await ask("post_impressions_unique,fb_reels_total_plays");
+  assert.equal(bad.status, 400);
+  assert.deepEqual((bad.body["error"] as Record<string, unknown>)["message"], "(#100) The value must be a valid insights metric");
+  const good = await ask("fb_reels_total_plays");
+  assert.equal(good.status, 200);
+  assert.equal((good.body["data"] as unknown[]).length, 1);
 });
 
 // ---- negative controls: never zeros for what was not read ----
@@ -238,7 +256,7 @@ test("without an insights token: graph_fields, the poster's token, likes and com
   const id = igPost("ABCdef123");
   g.metricObjects.set(id, { fields: { like_count: 14, comments_count: 5 }, insights: { reach: 999, likes: 14 } });
   g.metricObjects.set(`${PAGE}_2000007`, { fields: { comments: { summary: { total_count: 8 } }, shares: { count: 3 } }, insights: { post_total_media_view_unique: 999 } });
-  g.metricObjects.set("3000003", { reel: true, insights: { post_impressions_unique: 999 } });
+  g.metricObjects.set("3000003", { reel: true, insights: { fb_reels_total_plays: 999 } });
   const ig = read("instagram", id);
   const fb = read("facebook", `${PAGE}_2000007`);
   const reel = read("facebook", "3000003");

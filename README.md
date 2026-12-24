@@ -590,7 +590,7 @@ counters Meta returned, or `unavailable` with the reason in `detail`.
 |---|---|---|
 | Instagram post, carousel or Reel | `GET /{media}/insights?metric=reach,views,likes,comments,saved,shares,total_interactions` | `like_count`, `comments_count` |
 | Facebook post | `comments.summary`, `shares` fields, plus `GET /{post}/insights?metric=post_media_view,post_total_media_view_unique,post_reactions_like_total&period=lifetime` | `comments.summary`, `shares` |
-| Facebook Reel | `GET /{video}/video_insights?metric=post_impressions_unique,fb_reels_total_plays&period=lifetime` (reach, views) | unavailable |
+| Facebook Reel | `GET /{video}/video_insights?metric=fb_reels_total_plays&period=lifetime` (views; Meta offers a Reel no reach metric, and one unknown metric name fails the whole request) | unavailable |
 | any other venue | unavailable | unavailable |
 
 - A counter is sent only when Meta returned it: a metric missing from Meta's

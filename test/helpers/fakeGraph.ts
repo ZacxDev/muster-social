@@ -98,6 +98,15 @@ export interface MetricObject {
   fieldsError?: { status: number; code: number; message: string };
 }
 
+/** Every metric a Facebook Reel's /{video}/video_insights offers: the list
+ * Meta itself returned for a Reel asked with no metric param (Graph v24.0,
+ * measured 2026-12-24). There is no reach or impressions metric among them. */
+export const REEL_INSIGHTS_METRICS: ReadonlySet<string> = new Set([
+  "post_video_likes_by_reaction_type", "post_video_avg_time_watched", "post_video_social_actions",
+  "post_video_view_time", "blue_reels_play_count", "fb_reels_total_plays", "fb_reels_replay_count",
+  "post_video_retention_graph", "post_video_followers",
+]);
+
 // A hosted file is named by its path: like any static file server, a query
 // string on its URL is ignored (the stripping below, at each lookup).
 export class FakeGraph {
@@ -579,6 +588,11 @@ export class FakeGraph {
     }
     if (mo.insightsError) return this.err(res, mo.insightsError.status, mo.insightsError.message, mo.insightsError.code);
     const asked = (q.get("metric") ?? "").split(",").filter(Boolean);
+    // As Meta does (measured live, Graph v24.0): one name a Reel does not
+    // offer fails the WHOLE video_insights request, not just that metric.
+    if (video && asked.some((m) => !REEL_INSIGHTS_METRICS.has(m))) {
+      return this.err(res, 400, "(#100) The value must be a valid insights metric", 100);
+    }
     const lifetimeOnly = q.get("period") === "lifetime" && !mo.alwaysBoth;
     const data: unknown[] = [];
     for (const name of asked) {
