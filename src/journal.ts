@@ -29,8 +29,9 @@
 // unknown: it may have posted. While a site has an unresolved attempt, nothing
 // more is posted there until the owner resolves it.
 
-import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
+import { dirname, resolve } from "node:path";
 import { isStoryVenue } from "./sites/types.ts";
 
 export type JournalRecord =
@@ -233,18 +234,46 @@ function fsyncDir(dir: string): void {
   }
 }
 
-/** One process per state dir: a pid lock file. A lock left by a dead process
- * is taken over. */
-export function acquireLock(path: string): () => void {
+/** How often a held lock's mtime is refreshed, and how old it must be before a
+ * holder on ANOTHER host counts as dead. */
+export const LOCK_BEAT_MS = 15_000;
+export const LOCK_STALE_MS = 120_000;
+
+/** Lock paths this process holds right now. */
+const held = new Set<string>();
+
+/** One process per state dir: a lock file naming its holder ("<pid> <host>").
+ * A lock left by a dead process is taken over.
+ *
+ * A pid alone cannot tell: in a container the daemon is always pid 1, so after
+ * a power cut it found its own pid in the file and refused forever. The host
+ * settles it: on this host our own pid, not held by us, is a leftover, and any
+ * other pid can be probed. A holder on another host (a second pod on the same
+ * volume) cannot be probed, so it is live while it keeps the mtime fresh. */
+export function acquireLock(path: string, host: string = hostname()): () => void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const key = resolve(path);
+  const mine = `${process.pid} ${host}`;
   for (let i = 0; i < 2; i++) {
     try {
       const fd = openSync(path, "wx", 0o600);
-      writeSync(fd, String(process.pid));
+      writeSync(fd, mine);
       closeSync(fd);
-      return () => {
+      held.add(key);
+      const beat = setInterval(() => {
         try {
-          if (readFileSync(path, "utf8") === String(process.pid)) {
+          const now = new Date();
+          if (readFileSync(path, "utf8") === mine) utimesSync(path, now, now);
+        } catch {
+          /* gone: nothing to refresh */
+        }
+      }, LOCK_BEAT_MS);
+      beat.unref();
+      return () => {
+        clearInterval(beat);
+        held.delete(key);
+        try {
+          if (readFileSync(path, "utf8") === mine) {
             // only our own lock is removed
             unlinkSync(path);
           }
@@ -254,12 +283,23 @@ export function acquireLock(path: string): () => void {
       };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      const pid = Number(readFileSync(path, "utf8").trim());
-      if (pid && pidAlive(pid)) throw new Error(`another muster-social (pid ${pid}) holds ${path}`);
+      const [pidText = "", holderHost] = readFileSync(path, "utf8").trim().split(" ");
+      const pid = Number(pidText);
+      if (pid && holderAlive(path, key, pid, holderHost, host)) {
+        throw new Error(`another muster-social (pid ${pid}${holderHost ? ` on ${holderHost}` : ""}) holds ${path}`);
+      }
       unlinkSync(path);
     }
   }
   throw new Error(`could not take the lock ${path}`);
+}
+
+function holderAlive(path: string, key: string, pid: number, holderHost: string | undefined, host: string): boolean {
+  // Written by 0.6.1 or older: no host, so only the pid can be asked.
+  if (holderHost === undefined) return pidAlive(pid);
+  if (holderHost !== host) return Date.now() - statSync(path).mtimeMs < LOCK_STALE_MS;
+  if (pid === process.pid) return held.has(key);
+  return pidAlive(pid);
 }
 
 function pidAlive(pid: number): boolean {
