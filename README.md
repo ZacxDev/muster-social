@@ -225,7 +225,9 @@ complete one in this layout:
 | `/state/media` (`media_root`) | where `<angle>/<id>` refs resolve | only for media muster does not hold: a content entry's media are read from muster (below) |
 
 Run **one replica**, with the `Recreate` strategy: two daemons on one journal
-would both post (the lock also refuses a second one on the same volume).
+would both post. The lock also refuses a second one on the same volume, for as
+long as the first keeps it fresh. A lock left by a crash is taken over: at once
+when the same pod restarts, after two minutes from another pod.
 
 **Secrets come from environment variables**, never the config:
 

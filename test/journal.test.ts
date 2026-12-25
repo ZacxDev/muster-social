@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync, existsSync, utimesSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { Journal, JournalCorrupt, acquireLock, isUnresolved, phaseOf, resultFor } from "../src/journal.ts";
 import { tmp } from "./helpers/env.ts";
@@ -110,9 +111,69 @@ test("the lock admits one process; a dead holder's lock is taken over", () => {
     assert.ok(!existsSync(p));
     writeFileSync(p, "999999999");
     const r2 = acquireLock(p);
-    assert.equal(readFileSync(p, "utf8"), String(process.pid));
+    assert.equal(readFileSync(p, "utf8"), `${process.pid} ${hostname()}`);
     r2();
   } finally {
+    t.done();
+  }
+});
+
+test("a lock left by our own pid (a container restarted after a power cut) is taken over", () => {
+  const t = tmp();
+  try {
+    const p = join(t.dir, "lock");
+    const release = acquireLock(p);
+    const left = readFileSync(p, "utf8");
+    release();
+    writeFileSync(p, left);
+    const r2 = acquireLock(p);
+    assert.throws(() => acquireLock(p), /holds/, "and while held it still refuses");
+    r2();
+    assert.ok(!existsSync(p));
+  } finally {
+    t.done();
+  }
+});
+
+test("a holder on another host is live while its lock is fresh, even with our pid", () => {
+  const t = tmp();
+  try {
+    const p = join(t.dir, "lock");
+    writeFileSync(p, `${process.pid} pod-a`);
+    assert.throws(() => acquireLock(p, "pod-b"), /on pod-a\) holds/);
+    const at = (msAgo: number) => {
+      const d = new Date(Date.now() - msAgo);
+      utimesSync(p, d, d);
+    };
+    at(90_000);
+    assert.throws(() => acquireLock(p, "pod-b"), /holds/);
+    at(150_000);
+    const release = acquireLock(p, "pod-b");
+    assert.equal(readFileSync(p, "utf8"), `${process.pid} pod-b`);
+    release();
+  } finally {
+    t.done();
+  }
+});
+
+test("a held lock's mtime is kept fresh, and a released one is not touched again", (c) => {
+  const t = tmp();
+  c.mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const p = join(t.dir, "lock");
+    const release = acquireLock(p);
+    const old = new Date(Date.now() - 600_000);
+    utimesSync(p, old, old);
+    c.mock.timers.tick(15_000);
+    assert.throws(() => acquireLock(p, "pod-b"), /holds/, "one beat made it fresh");
+    const mine = readFileSync(p, "utf8");
+    release();
+    writeFileSync(p, mine);
+    utimesSync(p, old, old);
+    c.mock.timers.tick(15_000);
+    acquireLock(p, "pod-b")();
+  } finally {
+    c.mock.timers.reset();
     t.done();
   }
 });

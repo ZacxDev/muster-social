@@ -200,6 +200,11 @@ const MUTANTS = [
   ["MPM35-no-pass-budget", "src/postMetrics.ts", "|| this.d.now() - now >= budget)", "|| false)", "test/postMetrics.test.ts", "a slow Graph cannot hold posting"],
   ["MPM36-no-yield", "src/postMetrics.ts", "if (i > 0 && (this.d.shouldYield?.() ||", "if (i > 0 && (false ||", "test/postMetrics.test.ts", "a slow Graph cannot hold posting"],
   ["MPM37-interval-from-pass-start", "src/postMetrics.ts", "    try {\n      await this.pass(now);\n    } finally {", "    this.nextAt = now + (this.d.intervalMs ?? DEFAULT_METRICS_INTERVAL_MS);\n    try {\n      await this.pass(now);\n    } finally {", "test/postMetrics.test.ts", "a slow Graph cannot hold posting"],
+  // --- the process lock ---
+  ["ML01-lock-own-pid-leftover", "src/journal.ts", "if (pid === process.pid) return held.has(key);", "if (pid === process.pid) return true;", "test/journal.test.ts", "a lock left by our own pid"],
+  ["ML02-lock-held-by-us", "src/journal.ts", "if (pid === process.pid) return held.has(key);", "if (pid === process.pid) return false;", "test/journal.test.ts", "a lock left by our own pid"],
+  ["ML03-lock-other-host-fresh", "src/journal.ts", "if (holderHost !== host) return Date.now() - statSync(path).mtimeMs < LOCK_STALE_MS;", "if (holderHost !== host) return false;", "test/journal.test.ts", "a holder on another host is live"],
+  ["ML04-lock-heartbeat", "src/journal.ts", "if (readFileSync(path, \"utf8\") === mine) utimesSync(path, now, now);", "", "test/journal.test.ts", "mtime is kept fresh"],
 ];
 
 function sha(p) {
